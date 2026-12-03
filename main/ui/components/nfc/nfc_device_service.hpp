@@ -6706,7 +6706,11 @@ private:
                 // Determine card type from scan result to pick dump method
                 const auto p = base_record.tag.protocol;
                 const auto &id = base_record.tag.identity_fields;
-                const bool is_mfc = (p == ProtocolKind::MifareClassic);
+                // Recognise MIFARE Classic by protocol, type string or SAK
+                // (1K/4K/Mini), not only ProtocolKind::MifareClassic — the SPI
+                // scan sometimes reports a bare Iso14443A protocol for MFC, which
+                // would otherwise skip the crypto1 path and fall back to Gen1A.
+                const bool is_mfc = is_mfc_family(base_record.tag);
                 // SPI returns ATQA in wire order (LSB first: "4400" for NTAG)
                 auto norm_atqa = [](const std::string &s) -> std::string {
                     if (s.size() == 4) return s.substr(2, 2) + s.substr(0, 2);
