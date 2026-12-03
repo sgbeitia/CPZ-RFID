@@ -6721,6 +6721,7 @@ private:
                 std::vector<std::vector<uint8_t>> blocks;
                 std::string dump_err;
                 bool dumped = false;
+                bool mfc_keyauth = false;
 
                 if (is_ntag) {
                     push_log("> Dumping SPI ST25R (NTAG/MFU)...");
@@ -6730,22 +6731,34 @@ private:
                     push_log("> Dumping SPI ST25R (ISO15693)...");
                     dumped = spi_dev->scan_and_dump_iso15693(&card_info, &blocks, &dump_err);
                 } else if (is_mfc) {
-                    // The M5 NFC CAP reader (ST25R3916 over SPI) can only dump a
-                    // MIFARE Classic through the Gen1A magic backdoor. A normal
-                    // (non-magic) MFC needs crypto1 key authentication, which is
-                    // not implemented on this reader yet (it is on the I2C NFC
-                    // Unit / Grove and on PN532). Try the magic path, and if the
-                    // card is not magic say so plainly instead of the misleading
-                    // "Not a Gen1A magic card".
+                    // The M5 NFC CAP reader (ST25R3916 over SPI) supports two
+                    // MIFARE Classic dump paths: software crypto1 key
+                    // authentication (default + user key dictionary) for normal
+                    // cards, and the Gen1A magic backdoor for magic cards. Try
+                    // key authentication first; fall back to Gen1A so magic
+                    // cards (which often have unknown keys) still dump.
                     push_log("> Dumping SPI ST25R (MIFARE Classic)...");
-                    push_log("> Trying Gen1A magic backdoor...");
-                    dumped = spi_dev->scan_and_dump_gen1a(&card_info, &blocks, &dump_err);
-                    if (!dumped) {
-                        dump_err =
-                            "Standard MIFARE Classic (not a magic card). Key-based "
-                            "dump is not supported on the M5 NFC CAP yet; this reader "
-                            "can only dump magic Gen1A cards. Use the NFC Unit (I2C) "
-                            "or a PN532 for key-authenticated dumps.";
+                    push_log("> Trying crypto1 key authentication (default/known keys)...");
+                    std::string key_err;
+                    dumped = spi_dev->scan_and_dump_mfc(&mifare_keys_hex_list_,
+                                                        &card_info, &blocks, &key_err);
+                    if (dumped) {
+                        mfc_keyauth = true;
+                    } else {
+                        push_log(std::string("  key auth: ") +
+                                 (key_err.empty() ? "no sectors recovered" : key_err));
+                        push_log("> Trying Gen1A magic backdoor...");
+                        card_info = I2cCardInfo{};
+                        blocks.clear();
+                        std::string magic_err;
+                        dumped = spi_dev->scan_and_dump_gen1a(&card_info, &blocks, &magic_err);
+                        if (!dumped) {
+                            dump_err =
+                                "MIFARE Classic dump failed: no default/known key "
+                                "authenticated any sector and the card is not a Gen1A "
+                                "magic card. Add the correct keys (key list) or use a "
+                                "key-recovery attack, then dump again.";
+                        }
                     }
                 } else {
                     push_log("> Dumping SPI ST25R (Gen1A)...");
@@ -6761,7 +6774,7 @@ private:
                     const std::string type = i2c_protocol_to_tag_type(card_info.protocol);
                     if (!type.empty()) record.tag.tag_type = type;
                     if (!is_iso15) {
-                        if (is_ntag) record.tag.magic_type = "Normal";
+                        if (is_ntag || mfc_keyauth) record.tag.magic_type = "Normal";
                         else record.tag.magic_type = "Gen1A";
                     }
                     if (!card_info.atqa_hex.empty()) record.tag.identity_fields["ATQA"] = card_info.atqa_hex;
@@ -6784,7 +6797,8 @@ private:
                     }
 
                     record.mifare_dump = MifareClassicDump{};
-                    record.mifare_dump->sector_count = is_mfc ? 16 : 0;
+                    record.mifare_dump->sector_count =
+                        is_mfc ? (blocks.size() >= 256 ? 40 : (blocks.size() <= 20 ? 5 : 16)) : 0;
                     record.mifare_dump->block_count = static_cast<int>(dump_lines.size());
                     record.mifare_dump->blocks_hex = dump_lines;
                     record.mifare_dump->attack.method = AttackMethod::None;

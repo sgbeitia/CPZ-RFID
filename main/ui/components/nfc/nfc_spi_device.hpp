@@ -3036,6 +3036,1181 @@ public:
     }
 
 #endif
+
+    // ========================================================================
+    // MIFARE Classic crypto1 key-authentication dump (ported from the I2C
+    // ST25R3916 driver so the SPI NFC CAP can read standard, non-magic MFC
+    // cards with known/default keys). Transport primitives are mapped onto the
+    // SPI register/FIFO helpers via thin adapters below.
+    // ========================================================================
+
+    static constexpr uint8_t ST25R_IRQ_MAIN_RXS      = 0x20;
+    static constexpr uint8_t ST25R_IRQ_MAIN_RXE      = 0x10;
+    static constexpr uint8_t ST25R_IRQ_MAIN_TXE      = 0x08;
+    static constexpr uint8_t ST25R_IRQ_MAIN_COL      = 0x04;
+    static constexpr uint8_t ST25R_IRQ_TIMER_NFC_NRE = 0x40;
+
+    struct St25rIrqStatus {
+        uint8_t main = 0;
+        uint8_t timer_nfc = 0;
+        uint8_t error_wup = 0;
+        uint8_t target = 0;
+    };
+
+    // ── Transport adapters: I2C-driver primitive names → SPI helpers ──────────
+    bool st25r_write_reg(uint8_t reg, uint8_t val) { return write_reg(reg, val); }
+    bool st25r_read_reg(uint8_t reg, uint8_t &val) { return read_reg(reg, &val); }
+
+    // The I2C driver issues ST25R direct commands as the full 0xC0|cmd byte;
+    // the SPI direct_cmd() ORs 0xC0 internally, so strip it back to 6 bits.
+    bool mfc_direct_cmd(uint8_t full_cmd) { return direct_cmd(full_cmd & 0x3F); }
+
+    bool st25r_fifo_write(const uint8_t *data, uint8_t len) { return write_fifo(data, len); }
+
+    // Fixed-length FIFO read (ST25R SPI OP_READ_FIFO = 0x9F + len dummy bytes).
+    bool st25r_fifo_read(uint8_t *data, uint8_t len)
+    {
+        if (len == 0) return true;
+        std::vector<uint8_t> tx(static_cast<size_t>(len) + 1, 0);
+        std::vector<uint8_t> rx(static_cast<size_t>(len) + 1, 0);
+        tx[0] = ST25R_SPI_CMD_FIFO_READ;
+        if (!spi_transfer(tx.data(), rx.data(), tx.size())) return false;
+        std::memcpy(data, rx.data() + 1, len);
+        return true;
+    }
+
+    void st25r_set_ntx(uint16_t bytes_count, uint8_t last_bits = 0)
+    {
+        const uint16_t v = static_cast<uint16_t>(((bytes_count & 0x1FF) << 3) | (last_bits & 0x07));
+        st25r_write_reg(0x22, static_cast<uint8_t>((v >> 8) & 0xFF));
+        st25r_write_reg(0x23, static_cast<uint8_t>(v & 0xFF));
+    }
+
+    void delay_ms(int ms) { sleep_ms(ms); }
+    class FibonacciLFSRRight32 {
+    public:
+        explicit FibonacciLFSRRight32(uint32_t seed) : state_(seed) {}
+
+        bool step()
+        {
+            const bool out = (state_ & 0x1U) != 0;
+            const bool fb = (((state_ >> 16) ^ (state_ >> 18) ^ (state_ >> 19) ^ (state_ >> 21)) & 0x1U) != 0;
+            state_ = (state_ >> 1) | (static_cast<uint32_t>(fb) << 31);
+            return out;
+        }
+
+        uint32_t next32()
+        {
+            uint32_t v = 0;
+            for (uint32_t i = 0; i < 32; ++i) {
+                v |= (static_cast<uint32_t>(step()) << i);
+            }
+            return v;
+        }
+
+    private:
+        uint32_t state_ = 0;
+    };
+
+    class Crypto1Local {
+    public:
+        void init(uint64_t key48)
+        {
+            odd_ = 0U;
+            even_ = 0U;
+
+            for (int bit = 47; bit > 0; bit -= 2) {
+                odd_ = (odd_ << 1) | static_cast<uint32_t>((key48 >> (((bit - 1) ^ 7))) & 0x01ULL);
+                even_ = (even_ << 1) | static_cast<uint32_t>((key48 >> ((bit ^ 7))) & 0x01ULL);
+            }
+        }
+
+        uint32_t inject(uint32_t uid, uint32_t nt, bool encrypted = false)
+        {
+            return step32(uid ^ nt, encrypted);
+        }
+
+        bool step_with(bool in, bool enc = false)
+        {
+            const uint8_t out_bit = filter();
+            uint32_t feedback = enc ? static_cast<uint32_t>(out_bit) : 0U;
+
+            feedback ^= in ? 1U : 0U;
+            feedback ^= (odd_ & 0x0029CE5CU);
+            feedback ^= (even_ & 0x00870804U);
+
+            even_ = ((even_ << 1) & 0x00FFFFFFU) | evenparity32(feedback);
+
+            const uint32_t previous_odd = odd_;
+            odd_ = even_;
+            even_ = previous_odd;
+
+            return out_bit != 0;
+        }
+
+        uint8_t step8(uint8_t in, bool enc = false, uint8_t *last_ks_bit = nullptr)
+        {
+            uint8_t v = 0U;
+            for (uint8_t bit = 0U; bit < 8U; ++bit) {
+                v |= static_cast<uint8_t>(step_with(((in >> bit) & 0x01U) != 0U, enc)) << bit;
+            }
+            if (last_ks_bit) *last_ks_bit = parity_keystream_bit();
+            return v;
+        }
+
+        uint8_t parity_keystream_bit() const
+        {
+            return filter();
+        }
+
+        uint32_t step32(uint32_t in, bool enc = false)
+        {
+            uint32_t out = 0U;
+            for (uint8_t bit = 0U; bit < 32U; ++bit) {
+                out |= static_cast<uint32_t>(step_with(crypto_big_endian_bit(in, bit) != 0U, enc)) << (bit ^ 24U);
+            }
+            return out;
+        }
+
+        static uint8_t oddparity8(uint8_t x)
+        {
+            return static_cast<uint8_t>(!__builtin_parity(static_cast<unsigned int>(x)));
+        }
+
+        uint8_t encrypt_nr_ar(uint8_t out[8], uint32_t nr, uint32_t ar)
+        {
+            uint8_t parity = 0;
+            for (uint_fast8_t i = 0; i < 4; ++i) {
+                const uint8_t v = static_cast<uint8_t>((nr >> ((i ^ 0x03U) << 3)) & 0xFFU);
+                out[i] = static_cast<uint8_t>(step8(v, false) ^ v);
+                parity |= static_cast<uint8_t>((parity_keystream_bit() ^ oddparity8(v)) & 0x01U) << i;
+            }
+            for (uint_fast8_t pos = 4; pos < 8; ++pos) {
+                const uint8_t i = static_cast<uint8_t>(pos - 4);
+                const uint8_t v = static_cast<uint8_t>((ar >> (i << 3)) & 0xFFU);
+                out[pos] = static_cast<uint8_t>(step8(v, false) ^ v);
+                parity |= static_cast<uint8_t>((parity_keystream_bit() ^ oddparity8(v)) & 0x01U) << pos;
+            }
+            return parity;
+        }
+
+        uint32_t encrypt_stream(uint8_t *out, const uint8_t *in, uint8_t len)
+        {
+            uint32_t parity = 0;
+            for (uint_fast8_t i = 0; i < len; ++i) {
+                out[i] = static_cast<uint8_t>(in[i] ^ step8(0x00, false));
+                parity |= static_cast<uint32_t>((parity_keystream_bit() ^ oddparity8(in[i])) & 1U) << i;
+            }
+            return parity;
+        }
+
+    private:
+        static uint8_t evenparity32(uint32_t value)
+        {
+            return static_cast<uint8_t>(__builtin_parity(value));
+        }
+
+        static uint8_t crypto_big_endian_bit(uint32_t value, uint8_t bit)
+        {
+            return static_cast<uint8_t>((value >> (bit ^ 24U)) & 0x01U);
+        }
+
+        uint8_t filter() const
+        {
+            uint32_t f = 0U;
+            f |= (0x000F22C0U >> (odd_ & 0x0FU)) & 0x10U;
+            f |= (0x0006C9C0U >> ((odd_ >> 4U) & 0x0FU)) & 0x08U;
+            f |= (0x0003C8B0U >> ((odd_ >> 8U) & 0x0FU)) & 0x04U;
+            f |= (0x0001E458U >> ((odd_ >> 12U) & 0x0FU)) & 0x02U;
+            f |= (0x0000D938U >> ((odd_ >> 16U) & 0x0FU)) & 0x01U;
+            return static_cast<uint8_t>((0xEC57E80AU >> f) & 0x01U);
+        }
+
+        uint32_t odd_ = 0U;
+        uint32_t even_ = 0U;
+    };
+
+    static uint32_t bswap32_local(uint32_t v)
+    {
+        return ((v & 0x000000FFU) << 24) |
+               ((v & 0x0000FF00U) << 8) |
+               ((v & 0x00FF0000U) >> 8) |
+               ((v & 0xFF000000U) >> 24);
+    }
+
+    static uint32_t prng_successor_local(uint32_t value, uint32_t steps)
+    {
+        uint32_t prng = bswap32_local(value);
+        while (steps-- != 0U) {
+            const uint32_t feedback = ((prng >> 16U) ^ (prng >> 18U) ^ (prng >> 19U) ^ (prng >> 21U)) & 0x01U;
+            prng = (prng >> 1U) | (feedback << 31U);
+        }
+        return bswap32_local(prng);
+    }
+
+    static void suc_23(uint32_t nt, uint32_t &suc2, uint32_t &suc3)
+    {
+        FibonacciLFSRRight32 lfsr(nt);
+        lfsr.next32();
+        lfsr.next32();
+        suc2 = lfsr.next32();
+        suc3 = lfsr.next32();
+    }
+
+    static uint64_t key_to64(const std::array<uint8_t, 6> &k)
+    {
+        uint64_t v = 0;
+        v |= static_cast<uint64_t>(k[0]) << 40;
+        v |= static_cast<uint64_t>(k[1]) << 32;
+        v |= static_cast<uint64_t>(k[2]) << 24;
+        v |= static_cast<uint64_t>(k[3]) << 16;
+        v |= static_cast<uint64_t>(k[4]) << 8;
+        v |= static_cast<uint64_t>(k[5]);
+        return v;
+    }
+
+    static uint32_t array_to32(const uint8_t a[4])
+    {
+        return (static_cast<uint32_t>(a[0]) << 24) |
+               (static_cast<uint32_t>(a[1]) << 16) |
+               (static_cast<uint32_t>(a[2]) << 8) |
+               (static_cast<uint32_t>(a[3]));
+    }
+
+    static void append_parity(uint8_t *out,
+                              uint32_t out_len,
+                              const uint8_t *in,
+                              uint32_t in_len,
+                              uint32_t parity)
+    {
+        if (!out || !in) return;
+        const uint32_t required = (in_len * 9 + 7) >> 3;
+        if (out_len < required) return;
+        std::memset(out, 0, out_len);
+
+        uint32_t bitpos = 0;
+        for (uint32_t i = 0; i < in_len; ++i) {
+            uint8_t v = in[i];
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t b = static_cast<uint8_t>((v >> k) & 1U);
+                if (b) out[bitpos >> 3] |= static_cast<uint8_t>(1U << (bitpos & 7));
+                ++bitpos;
+            }
+            const uint8_t pb = static_cast<uint8_t>((parity >> i) & 1U);
+            if (pb) out[bitpos >> 3] |= static_cast<uint8_t>(1U << (bitpos & 7));
+            ++bitpos;
+        }
+    }
+
+    static bool decode_st25r3916_parity_frame(const uint8_t *encoded,
+                                              uint16_t encoded_bits,
+                                              uint8_t *out,
+                                              uint8_t *parity,
+                                              uint16_t max_out,
+                                              uint16_t &out_len)
+    {
+        if (!encoded || !out || !parity) return false;
+        const uint16_t bytes = static_cast<uint16_t>(encoded_bits / 9U);
+        if (bytes == 0 || bytes > max_out) return false;
+        std::memset(out, 0, max_out);
+        std::memset(parity, 0, max_out);
+
+        for (uint16_t i = 0; i < bytes; ++i) {
+            for (uint16_t bit = 0; bit < 8; ++bit) {
+                const uint16_t src_bit = static_cast<uint16_t>(i * 9U + bit);
+                const uint8_t b = static_cast<uint8_t>((encoded[src_bit >> 3] >> (src_bit & 7U)) & 0x01U);
+                out[i] = static_cast<uint8_t>(out[i] | (b << bit));
+            }
+            const uint16_t parity_bit = static_cast<uint16_t>(i * 9U + 8U);
+            parity[i] = static_cast<uint8_t>((encoded[parity_bit >> 3] >> (parity_bit & 7U)) & 0x01U);
+        }
+        out_len = bytes;
+        return true;
+    }
+    static int mfc_sector_count_from_sak_tag(uint8_t sak, const std::string &tag_type)
+    {
+        const uint8_t sak_norm = normalize_mifare_classic_sak(sak);
+        if (sak_norm == 0x18 || tag_type.find("4K") != std::string::npos) return 40;
+        if (sak == 0x09 || tag_type.find("Mini") != std::string::npos) return 5;
+        return 16;
+    }
+
+    static uint8_t normalize_mifare_classic_sak(uint8_t sak)
+    {
+        if (sak == 0x88) return 0x08;
+        if (sak == 0x98) return 0x18;
+        return sak;
+    }
+
+    static bool is_mifare_classic_family_sak(uint8_t sak)
+    {
+        const uint8_t normalized = normalize_mifare_classic_sak(sak);
+        return (normalized == 0x08 || normalized == 0x09 || normalized == 0x18 ||
+                normalized == 0x28 || normalized == 0x38 || normalized == 0x1C);
+    }
+
+    static int mfc_sector_first_block(int sector)
+    {
+        return (sector < 32) ? (sector * 4) : (128 + (sector - 32) * 16);
+    }
+
+    static int mfc_sector_block_count(int sector)
+    {
+        return (sector < 32) ? 4 : 16;
+    }
+
+    static int mfc_sector_trailer_block(int sector)
+    {
+        return mfc_sector_first_block(sector) + mfc_sector_block_count(sector) - 1;
+    }
+
+    static bool parse_mfc_key_hex12(const std::string &raw, std::array<uint8_t, 6> &out)
+    {
+        std::string hex;
+        hex.reserve(12);
+        for (char c : raw) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (std::isspace(uc)) continue;
+            if (!std::isxdigit(uc)) return false;
+            hex.push_back(static_cast<char>(std::toupper(uc)));
+        }
+        if (hex.size() != 12) return false;
+
+        for (size_t i = 0; i < 6; ++i) {
+            const std::string pair = hex.substr(i * 2, 2);
+            out[i] = static_cast<uint8_t>(std::strtoul(pair.c_str(), nullptr, 16));
+        }
+        return true;
+    }
+
+    static void append_external_mfc_keys(std::vector<std::array<uint8_t, 6>> &keys,
+                                         const std::vector<std::string> *external_hex)
+    {
+        if (!external_hex) return;
+        for (const auto &line : *external_hex) {
+            std::array<uint8_t, 6> parsed{};
+            if (!parse_mfc_key_hex12(line, parsed)) continue;
+            if (std::find(keys.begin(), keys.end(), parsed) == keys.end()) {
+                keys.push_back(parsed);
+            }
+        }
+    }
+    static std::string hex_compact(const uint8_t *data, size_t len)
+    {
+        std::string out;
+        out.reserve(len * 2);
+        for (size_t i = 0; i < len; ++i) {
+            char h[3];
+            std::snprintf(h, sizeof(h), "%02X", data[i]);
+            out += h;
+        }
+        return out;
+    }
+    uint32_t st25r_ms_to_64fc(int timeout_ms)
+    {
+        if (timeout_ms <= 0) return 1;
+        const uint64_t raw = (static_cast<uint64_t>(timeout_ms) * 13560ULL + 63ULL) / 64ULL;
+        return static_cast<uint32_t>(std::min<uint64_t>(raw, 0xFFFFULL));
+    }
+
+    void st25r_clear_irq_regs()
+    {
+        uint8_t dummy = 0;
+        st25r_read_reg(0x1A, dummy);
+        st25r_read_reg(0x1B, dummy);
+        st25r_read_reg(0x1C, dummy);
+        st25r_read_reg(0x1D, dummy);
+    }
+
+    bool st25r_config_nfca_rx_timers(int timeout_ms)
+    {
+        // Match the RFAL default NFCA receive path closely enough for magic-card
+        // probing: 64/fc steps, NRT tied to the end of TX, tiny MRT.
+        if (!st25r_write_reg(0x12, 0x00)) return false;
+        if (!st25r_write_reg(0x0F, 0x01)) return false;
+
+        const uint32_t nrt_64fc = st25r_ms_to_64fc(timeout_ms);
+        if (!st25r_write_reg(0x10, static_cast<uint8_t>((nrt_64fc >> 8) & 0xFF))) return false;
+        if (!st25r_write_reg(0x11, static_cast<uint8_t>(nrt_64fc & 0xFF))) return false;
+        return true;
+    }
+
+    St25rIrqStatus st25r_read_irq_status(bool include_error = false)
+    {
+        St25rIrqStatus irq;
+        st25r_read_reg(0x1A, irq.main);
+        st25r_read_reg(0x1B, irq.timer_nfc);
+        if (include_error) st25r_read_reg(0x1C, irq.error_wup);
+        return irq;
+    }
+
+    bool st25r_wait_for_nfca_rx(St25rIrqStatus &first_irq,
+                                St25rIrqStatus &last_irq,
+                                int timeout_ms)
+    {
+        auto start = std::chrono::steady_clock::now();
+        bool saw_rxs = false;
+
+        while (true) {
+            St25rIrqStatus irq = st25r_read_irq_status(false);
+            if (!saw_rxs && (irq.main || irq.timer_nfc)) first_irq = irq;
+            if (irq.main & ST25R_IRQ_MAIN_COL) {
+                last_irq = irq;
+                return false;
+            }
+            if (!saw_rxs) {
+                if ((irq.timer_nfc & ST25R_IRQ_TIMER_NFC_NRE) && !(irq.main & ST25R_IRQ_MAIN_RXS)) {
+                    last_irq = irq;
+                    return false;
+                }
+                if (irq.main & (ST25R_IRQ_MAIN_RXS | ST25R_IRQ_MAIN_RXE)) {
+                    saw_rxs = true;
+                    if (irq.main & ST25R_IRQ_MAIN_RXE) {
+                        last_irq = irq;
+                        return true;
+                    }
+                }
+            } else {
+                if (irq.main & ST25R_IRQ_MAIN_RXE) {
+                    last_irq = irq;
+                    return true;
+                }
+                if (irq.timer_nfc & ST25R_IRQ_TIMER_NFC_NRE) {
+                    last_irq = irq;
+                    return false;
+                }
+            }
+
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (elapsed >= timeout_ms) {
+                last_irq = irq;
+                return false;
+            }
+        }
+    }
+
+    bool st25r_read_fifo_count(uint16_t &fifo_cnt)
+    {
+        uint8_t fifo_lo = 0;
+        uint8_t fifo_hi = 0;
+        if (!st25r_read_reg(0x1E, fifo_lo)) return false;
+        if (!st25r_read_reg(0x1F, fifo_hi)) return false;
+        fifo_cnt = static_cast<uint16_t>((static_cast<uint16_t>((fifo_hi >> 6) & 0x03) << 8) | fifo_lo);
+        return true;
+    }
+
+    bool st25r_wait_fifo_after_missed_rxe(uint16_t &fifo_cnt, int window_us = 1800)
+    {
+        fifo_cnt = 0;
+        auto start = std::chrono::steady_clock::now();
+        while (true) {
+            if (!st25r_read_fifo_count(fifo_cnt)) return false;
+            if (fifo_cnt > 0) return true;
+
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (elapsed_us >= window_us) return false;
+        }
+    }
+
+    // Poll IRQ_MAIN (0x1A) until `mask` bits are set or `timeout_ms` expires.
+    // Returns the IRQ_MAIN byte (0 on timeout).
+    uint8_t st25r_wait_irq(uint8_t mask, int timeout_ms)
+    {
+        // No sleep between polls: ISO14443A card responses start within ~302µs
+        // after TX ends. With delay_ms(1) the RECEIVE command would arrive after
+        // the card is already done. Tight I2C polling (~200µs/read) is needed.
+        auto start = std::chrono::steady_clock::now();
+        while (true) {
+            uint8_t irq = 0;
+            st25r_read_reg(0x1A, irq);
+            if (irq & mask) return irq;
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (elapsed >= timeout_ms) return 0;
+            // No sleep — tight polling required for NFC timing
+        }
+    }
+    bool st25r_init_nfca_reader()
+    {
+        mfc_direct_cmd(0xD6);              // ADJUST_REGULATORS
+        delay_ms(5);
+        st25r_write_reg(0x02, 0x80);  // OP_CONTROL: osc only
+        delay_ms(10);
+        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
+
+        st25r_write_reg(0x03, 0x08);  // ISO14443A initiator
+        st25r_write_reg(0x04, 0x00);  // 106kbps
+        st25r_write_reg(0x05, 0x00);  // standard parity
+        st25r_write_reg(0x09, 0x03);  // antenna drivers
+        st25r_write_reg(0x26, 0x80);  // mask osc irq
+        st25r_write_reg(0x0B, 0x08);
+        st25r_write_reg(0x0C, 0x2D);
+        st25r_write_reg(0x0D, 0xD8);
+        st25r_write_reg(0x0E, 0x22);
+
+        mfc_direct_cmd(0xC8);              // NFC_INITIAL_FIELD_ON
+        delay_ms(10);
+        {
+            uint8_t op = 0x80;
+            st25r_read_reg(0x02, op);
+            if (!st25r_write_reg(0x02, op | 0x48)) return false;  // tx_en|rx_en
+        }
+        delay_ms(5);
+        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
+        return true;
+    }
+
+    bool st25r_set_aux_crc_mode(bool no_crc_rx)
+    {
+        uint8_t aux = 0;
+        if (!st25r_read_reg(0x0A, aux)) return false;
+        if (no_crc_rx) aux |= 0x80;
+        else aux &= static_cast<uint8_t>(~0x80);
+        return st25r_write_reg(0x0A, aux);
+    }
+
+    bool st25r_nfca_transceive(const uint8_t *tx,
+                               uint8_t tx_len,
+                               bool with_crc,
+                               uint8_t *rx,
+                               uint8_t &rx_len,
+                               int timeout_ms,
+                               uint8_t iso14443a_settings = 0x00,
+                               bool no_crc_rx = false,
+                               uint8_t last_bits = 0,
+                               bool issue_stop = true)
+    {
+        auto &hexlog = NfcHexLog::get();
+        if (!tx || tx_len == 0 || !rx || rx_len == 0) return false;
+        hexlog.log_tx("NFC", tx, tx_len);
+        if (!st25r_write_reg(0x05, iso14443a_settings)) return false;
+        if (!st25r_set_aux_crc_mode(no_crc_rx)) return false;
+        if (!st25r_config_nfca_rx_timers(timeout_ms)) return false;
+
+        if (issue_stop) mfc_direct_cmd(0xC2);  // STOP
+        mfc_direct_cmd(0xD5);  // RESET_RXGAIN
+        mfc_direct_cmd(0xDB);  // CLEAR_FIFO
+        if (!st25r_fifo_write(tx, tx_len)) return false;
+        const uint16_t ntx_bytes = (last_bits == 0) ? tx_len : static_cast<uint16_t>(tx_len - 1);
+        st25r_set_ntx(ntx_bytes, last_bits);
+        st25r_clear_irq_regs();
+        mfc_direct_cmd(with_crc ? 0xC4 : 0xC5);
+
+        St25rIrqStatus first_irq;
+        St25rIrqStatus last_irq;
+        uint16_t fifo_cnt = 0;
+        if (!st25r_wait_for_nfca_rx(first_irq, last_irq, timeout_ms)) {
+            // Some frames can be fully received while RXE/RXS sampling is missed
+            // by tight polling windows; do a short FIFO check before failing.
+            if (!st25r_wait_fifo_after_missed_rxe(fifo_cnt)) return false;
+        } else {
+            if (!st25r_read_fifo_count(fifo_cnt)) return false;
+        }
+        if (fifo_cnt == 0) return false;
+        const uint8_t to_read = std::min<uint16_t>(fifo_cnt, rx_len);
+        if (!st25r_fifo_read(rx, to_read)) return false;
+        if (fifo_cnt > to_read) {
+            uint8_t sink[32] = {0};
+            uint16_t rem = static_cast<uint16_t>(fifo_cnt - to_read);
+            while (rem > 0) {
+                const uint8_t n = static_cast<uint8_t>(std::min<uint16_t>(rem, sizeof(sink)));
+                st25r_fifo_read(sink, n);
+                rem = static_cast<uint16_t>(rem - n);
+            }
+        }
+        rx_len = to_read;
+        if (rx_len > 0) hexlog.log_rx("NFC", rx, rx_len);
+        return true;
+    }
+
+    bool st25r_nfca_transmit_only(const uint8_t *tx,
+                                  uint8_t tx_len,
+                                  bool with_crc,
+                                  uint8_t iso14443a_settings = 0x00,
+                                  uint8_t last_bits = 0,
+                                  int timeout_ms = 20)
+    {
+        if (!tx || tx_len == 0) return false;
+        if (!st25r_write_reg(0x05, iso14443a_settings)) return false;
+        if (!st25r_set_aux_crc_mode(false)) return false;
+
+        mfc_direct_cmd(0xDB);  // CLEAR_FIFO
+        if (!st25r_fifo_write(tx, tx_len)) return false;
+        const uint16_t ntx_bytes = (last_bits == 0) ? tx_len : static_cast<uint16_t>(tx_len - 1);
+        st25r_set_ntx(ntx_bytes, last_bits);
+        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
+        mfc_direct_cmd(with_crc ? 0xC4 : 0xC5);
+
+        const uint8_t irq = st25r_wait_irq(0x08 | 0x04, timeout_ms);
+        return (irq & 0x08) != 0;
+    }
+
+    bool st25r_nfca_select_uid_current_field(std::vector<uint8_t> &uid, uint8_t &sak)
+    {
+        uid.clear();
+        sak = 0;
+
+        // WUPA short frame (retry once — some cards need extra RF stabilization time)
+        mfc_direct_cmd(0xDB);
+        mfc_direct_cmd(0xC7);
+        uint8_t irq = st25r_wait_irq(0x10 | 0x04, 25);
+        if (!(irq & 0x10)) {
+            mfc_direct_cmd(0xDB);
+            mfc_direct_cmd(0xC7);
+            irq = st25r_wait_irq(0x10 | 0x04, 40);
+        }
+        if (!(irq & 0x10)) return false;
+        uint8_t atqa_len = 0;
+        uint8_t atqa[8] = {0};
+        if (!st25r_read_reg(0x1E, atqa_len) || atqa_len < 2) return false;
+        const uint8_t atqa_read = std::min<uint8_t>(atqa_len, sizeof(atqa));
+        if (!st25r_fifo_read(atqa, atqa_read)) return false;
+        if (atqa_len > atqa_read) {
+            uint8_t sink[8] = {0};
+            uint8_t rem = static_cast<uint8_t>(atqa_len - atqa_read);
+            while (rem > 0) {
+                const uint8_t n = std::min<uint8_t>(rem, sizeof(sink));
+                st25r_fifo_read(sink, n);
+                rem = static_cast<uint8_t>(rem - n);
+            }
+        }
+        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
+
+        // CL1 anticollision
+        const uint8_t anticol1[2] = {0x93, 0x20};
+        uint8_t cl1_len = 8;
+        uint8_t cl1[8] = {0};
+        if (!st25r_nfca_transceive(anticol1, 2, false, cl1, cl1_len, 50, 0x01, false, 0)) return false;
+        if (cl1_len < 5) return false;
+
+        const uint8_t sel1[9] = {
+            0x93, 0x70, cl1[0], cl1[1], cl1[2], cl1[3], cl1[4], 0x00, 0x00
+        };
+        const uint16_t sel1_c = crc_a(sel1, 7);
+        uint8_t sel1_raw[9] = {
+            sel1[0], sel1[1], sel1[2], sel1[3], sel1[4], sel1[5], sel1[6],
+            static_cast<uint8_t>(sel1_c & 0xFF),
+            static_cast<uint8_t>((sel1_c >> 8) & 0xFF)
+        };
+        uint8_t sak_len = 4;
+        uint8_t sak_buf[4] = {0};
+        if (!st25r_nfca_transceive(sel1_raw, sizeof(sel1_raw), false, sak_buf, sak_len, 50, 0x00, false, 0)) return false;
+        if (sak_len < 1) return false;
+        sak = sak_buf[0];
+
+        // GroveNFC behavior: CT(0x88) means cascade UID.
+        // Some readers/cards may not present SAK cascade bit reliably in this step.
+        const bool cascade = (cl1[0] == 0x88);
+        if (!cascade) {
+            uid.assign(cl1, cl1 + 4);
+            return true;
+        }
+
+        const uint8_t anticol2[2] = {0x95, 0x20};
+        uint8_t cl2_len = 8;
+        uint8_t cl2[8] = {0};
+        if (!st25r_nfca_transceive(anticol2, 2, false, cl2, cl2_len, 50, 0x01, false, 0)) return false;
+        if (cl2_len < 5) return false;
+
+        const uint8_t sel2[9] = {
+            0x95, 0x70, cl2[0], cl2[1], cl2[2], cl2[3], cl2[4], 0x00, 0x00
+        };
+        const uint16_t sel2_c = crc_a(sel2, 7);
+        uint8_t sel2_raw[9] = {
+            sel2[0], sel2[1], sel2[2], sel2[3], sel2[4], sel2[5], sel2[6],
+            static_cast<uint8_t>(sel2_c & 0xFF),
+            static_cast<uint8_t>((sel2_c >> 8) & 0xFF)
+        };
+        sak_len = 4;
+        std::memset(sak_buf, 0, sizeof(sak_buf));
+        if (!st25r_nfca_transceive(sel2_raw, sizeof(sel2_raw), false, sak_buf, sak_len, 50, 0x00, false, 0)) return false;
+        if (sak_len < 1) return false;
+        sak = sak_buf[0];
+
+        uid = {cl1[1], cl1[2], cl1[3], cl2[0], cl2[1], cl2[2], cl2[3]};
+        return true;
+    }
+
+    bool st25r_nfca_reselect_current_field(std::vector<uint8_t> &uid,
+                                           uint8_t &sak,
+                                           bool send_halt_pre_step = false)
+    {
+        if (send_halt_pre_step) {
+            const uint8_t halt_no_crc[2] = {0x50, 0x00};
+            (void)st25r_nfca_transmit_only(halt_no_crc, 2, false, 0x00, 0, 25);
+            delay_ms(5);
+        }
+        return st25r_nfca_select_uid_current_field(uid, sak);
+    }
+
+    bool st25r_nfca_select_uid(std::vector<uint8_t> &uid,
+                               uint8_t &sak,
+                               bool send_halt_pre_step = false)
+    {
+        if (!st25r_init_nfca_reader()) return false;
+        return st25r_nfca_reselect_current_field(uid, sak, send_halt_pre_step);
+    }
+
+    bool st25r_mfc_send_encrypted(Crypto1Local &crypto, const uint8_t *tx, uint8_t tx_len)
+    {
+        if (!tx || tx_len == 0 || tx_len > 32) return false;
+
+        uint8_t plain[34] = {0};
+        std::memcpy(plain, tx, tx_len);
+        const uint16_t crc = crc_a(tx, tx_len);
+        plain[tx_len] = static_cast<uint8_t>(crc & 0xFF);
+        plain[tx_len + 1] = static_cast<uint8_t>((crc >> 8) & 0xFF);
+
+        const uint8_t tx_with_crc = static_cast<uint8_t>(tx_len + 2);
+        uint8_t enc[34] = {0};
+        const uint32_t parity = crypto.encrypt_stream(enc, plain, tx_with_crc);
+
+        const uint16_t total_bits = static_cast<uint16_t>(9U * tx_with_crc);
+        const uint8_t stream_len = static_cast<uint8_t>((total_bits + 7U) >> 3);
+        uint8_t bitstream[40] = {0};
+        append_parity(bitstream, sizeof(bitstream), enc, tx_with_crc, parity);
+
+        if (!st25r_write_reg(0x05, 0xC0)) return false;  // no_tx_par | no_rx_par (MFC encrypted parity framing)
+
+        mfc_direct_cmd(0xDB);
+        if (!st25r_fifo_write(bitstream, stream_len)) return false;
+        st25r_set_ntx(static_cast<uint16_t>(total_bits >> 3), static_cast<uint8_t>(total_bits & 0x07));
+        st25r_clear_irq_regs();
+        mfc_direct_cmd(0xC5);  // TRANSMIT_WITHOUT_CRC
+        return true;
+    }
+
+    bool st25r_mfc_transceive_encrypted(Crypto1Local &crypto,
+                                        uint8_t *rx,
+                                        uint8_t &rx_len,
+                                        const uint8_t *tx,
+                                        uint8_t tx_len,
+                                        int timeout_ms,
+                                        bool include_crc,
+                                        bool decrypt)
+    {
+        if (!rx || rx_len == 0 || !tx || tx_len == 0) return false;
+
+        if (!st25r_set_aux_crc_mode(include_crc)) return false;
+        if (!st25r_mfc_send_encrypted(crypto, tx, tx_len)) return false;
+
+        const uint8_t expect_plain = static_cast<uint8_t>(rx_len + (include_crc ? 2 : 0));
+        const uint16_t expect_bits = static_cast<uint16_t>(expect_plain * 9U);
+        const uint8_t expect_encoded = static_cast<uint8_t>((expect_bits + 7U) >> 3);
+
+        uint8_t encoded[48] = {0};
+        St25rIrqStatus first_irq;
+        St25rIrqStatus last_irq;
+        uint16_t fifo_cnt = 0;
+        if (!st25r_wait_for_nfca_rx(first_irq, last_irq, timeout_ms)) {
+            if (!st25r_wait_fifo_after_missed_rxe(fifo_cnt)) return false;
+        } else {
+            if (!st25r_read_fifo_count(fifo_cnt)) return false;
+        }
+        if (fifo_cnt < expect_encoded) return false;
+        if (!st25r_fifo_read(encoded, expect_encoded)) return false;
+        if (fifo_cnt > expect_encoded) {
+            uint8_t sink[32] = {0};
+            uint16_t rem = static_cast<uint16_t>(fifo_cnt - expect_encoded);
+            while (rem > 0) {
+                const uint8_t n = static_cast<uint8_t>(std::min<uint16_t>(rem, sizeof(sink)));
+                st25r_fifo_read(sink, n);
+                rem = static_cast<uint16_t>(rem - n);
+            }
+        }
+
+        uint8_t rbuf[34] = {0};
+        uint8_t rpar[34] = {0};
+        uint16_t decoded_len = 0;
+        if (!decode_st25r3916_parity_frame(encoded, expect_bits, rbuf, rpar, sizeof(rbuf), decoded_len) ||
+            decoded_len != expect_plain) {
+            return false;
+        }
+
+        if (decrypt) {
+            if (expect_plain == 1) {
+                const uint8_t ret = static_cast<uint8_t>(rbuf[0] & 0x0F);
+                uint8_t res = 0;
+                res |= static_cast<uint8_t>(crypto.step_with(0) ^ ((ret >> 0) & 1U)) << 0;
+                res |= static_cast<uint8_t>(crypto.step_with(0) ^ ((ret >> 1) & 1U)) << 1;
+                res |= static_cast<uint8_t>(crypto.step_with(0) ^ ((ret >> 2) & 1U)) << 2;
+                res |= static_cast<uint8_t>(crypto.step_with(0) ^ ((ret >> 3) & 1U)) << 3;
+                if (res != 0x0A) return false;
+                rx[0] = res;
+                rx_len = 1;
+                return true;
+            }
+
+            for (uint8_t i = 0; i < expect_plain; ++i) {
+                rbuf[i] ^= crypto.step8(0, false);
+                const uint8_t plain_parity = static_cast<uint8_t>(crypto.parity_keystream_bit() ^ rpar[i]);
+                if (Crypto1Local::oddparity8(rbuf[i]) != plain_parity) return false;
+            }
+        }
+
+        if (include_crc) {
+            if (expect_plain < 3) return false;
+            const uint16_t crc_calc = crc_a(rbuf, rx_len);
+            const uint16_t crc_rx = static_cast<uint16_t>(rbuf[expect_plain - 2]) |
+                                    (static_cast<uint16_t>(rbuf[expect_plain - 1]) << 8);
+            if (crc_calc != crc_rx) return false;
+        }
+
+        std::memcpy(rx, rbuf, rx_len);
+        return true;
+    }
+
+    bool st25r_mfc_authenticate(uint8_t auth_cmd,
+                                uint8_t block,
+                                const std::array<uint8_t, 6> &key,
+                                const std::vector<uint8_t> &uid,
+                                Crypto1Local &crypto)
+    {
+        auto &hexlog = NfcHexLog::get();
+        char auth_label[32];
+        std::snprintf(auth_label, sizeof(auth_label), "MFC-AUTH blk%02X cmd%02X", block, auth_cmd);
+
+        uint8_t rb_len = 8;
+        uint8_t rb[8] = {0};
+        const uint8_t auth_frame[2] = {auth_cmd, block};
+        hexlog.log_tx(auth_label, auth_frame, 2);
+        if (!st25r_nfca_transceive(auth_frame, 2, true, rb, rb_len, 40, 0x00, false, 0) || rb_len < 4) {
+            hexlog.log_event(auth_label, "FAIL: no NT response");
+            return false;
+        }
+        hexlog.log_rx(auth_label, rb, rb_len);  // NT
+
+        if (uid.size() < 4) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(90));
+
+        uint8_t tail4[4] = {uid[uid.size() - 4], uid[uid.size() - 3], uid[uid.size() - 2], uid[uid.size() - 1]};
+        const uint32_t u32 = array_to32(tail4);
+        const uint32_t nt = array_to32(rb);
+
+        static thread_local std::mt19937 rng(static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        const uint32_t nr_seed = rng();
+        uint8_t nr_bytes[4] = {
+            static_cast<uint8_t>((nr_seed >> 24) & 0xFFU),
+            static_cast<uint8_t>((nr_seed >> 16) & 0xFFU),
+            static_cast<uint8_t>((nr_seed >> 8) & 0xFFU),
+            static_cast<uint8_t>(nr_seed & 0xFFU)
+        };
+
+        uint8_t ab[8] = {0};
+        uint8_t parity = 0;
+
+        crypto.init(key_to64(key));
+        (void)crypto.inject(u32, nt, false);
+
+        uint32_t reader_prng = prng_successor_local(nt, 32U);
+        for (uint8_t i = 0; i < 4; ++i) {
+            const uint8_t v = nr_bytes[i];
+            ab[i] = static_cast<uint8_t>(crypto.step8(v, false) ^ v);
+            parity |= static_cast<uint8_t>((crypto.parity_keystream_bit() ^ Crypto1Local::oddparity8(v)) & 0x01U) << i;
+        }
+        for (uint8_t i = 0; i < 4; ++i) {
+            reader_prng = prng_successor_local(reader_prng, 8U);
+            const uint8_t plain_byte = static_cast<uint8_t>(reader_prng & 0xFFU);
+            // AR bytes use keystream generated with zero input, then XOR plain successor byte.
+            ab[4U + i] = static_cast<uint8_t>(crypto.step8(0x00, false) ^ plain_byte);
+            parity |= static_cast<uint8_t>((crypto.parity_keystream_bit() ^ Crypto1Local::oddparity8(plain_byte)) & 0x01U) << (4U + i);
+        }
+        const uint32_t expected_at = prng_successor_local(reader_prng, 32U);
+        const uint8_t expected_at_bytes[4] = {
+            static_cast<uint8_t>((expected_at >> 24) & 0xFFU),
+            static_cast<uint8_t>((expected_at >> 16) & 0xFFU),
+            static_cast<uint8_t>((expected_at >> 8) & 0xFFU),
+            static_cast<uint8_t>(expected_at & 0xFFU)
+        };
+
+        uint8_t bitstream[9] = {0};
+        append_parity(bitstream, sizeof(bitstream), ab, sizeof(ab), parity);
+
+        mfc_direct_cmd(0xD5);  // RESET_RX_GAIN
+        if (!st25r_write_reg(0x05, 0xC0)) return false;  // no_tx_par | no_rx_par
+        if (!st25r_set_aux_crc_mode(true)) return false; // no_crc_rx
+
+        mfc_direct_cmd(0xDB);
+        hexlog.log_tx(auth_label, bitstream, sizeof(bitstream));  // {NR,AR} encrypted
+        if (!st25r_fifo_write(bitstream, sizeof(bitstream))) {
+            hexlog.log_event(auth_label, "FAIL: FIFO write NR/AR");
+            return false;
+        }
+        st25r_set_ntx(sizeof(bitstream), 0);
+        st25r_clear_irq_regs();
+        mfc_direct_cmd(0xC5);  // TRANSMIT_WITHOUT_CRC
+
+        constexpr uint16_t at_bits = 4U * 9U;
+        constexpr uint8_t at_encoded_len = static_cast<uint8_t>((at_bits + 7U) >> 3);
+        St25rIrqStatus first_irq;
+        St25rIrqStatus last_irq;
+        uint16_t fifo_cnt = 0;
+        if (!st25r_wait_for_nfca_rx(first_irq, last_irq, 50)) {
+            if (!st25r_wait_fifo_after_missed_rxe(fifo_cnt)) {
+                hexlog.log_event(auth_label, "FAIL: timeout waiting AT");
+                return false;
+            }
+        } else {
+            if (!st25r_read_fifo_count(fifo_cnt)) {
+                hexlog.log_event(auth_label, "FAIL: timeout waiting AT");
+                return false;
+            }
+        }
+        if (fifo_cnt < at_encoded_len) {
+            hexlog.log_event(auth_label, "FAIL: timeout waiting AT");
+            return false;
+        }
+
+        uint8_t ba_encoded[at_encoded_len] = {0};
+        if (!st25r_fifo_read(ba_encoded, sizeof(ba_encoded))) {
+            hexlog.log_event(auth_label, "FAIL: FIFO read AT");
+            return false;
+        }
+        if (fifo_cnt > at_encoded_len) {
+            uint8_t sink[16] = {0};
+            uint16_t rem = static_cast<uint16_t>(fifo_cnt - at_encoded_len);
+            while (rem > 0) {
+                const uint8_t n = static_cast<uint8_t>(std::min<uint16_t>(rem, sizeof(sink)));
+                st25r_fifo_read(sink, n);
+                rem = static_cast<uint16_t>(rem - n);
+            }
+        }
+        hexlog.log_rx(auth_label, ba_encoded, sizeof(ba_encoded));  // AT encoded
+
+        uint8_t ba[4] = {0};
+        uint8_t ba_parity[4] = {0};
+        uint16_t ba_len = 0;
+        if (!decode_st25r3916_parity_frame(ba_encoded, at_bits, ba, ba_parity, sizeof(ba), ba_len) || ba_len != 4) {
+            hexlog.log_event(auth_label, "FAIL: decode AT frame");
+            return false;
+        }
+
+        uint8_t at2[4] = {0};
+        for (int i = 0; i < 4; ++i) {
+            at2[i] = static_cast<uint8_t>(ba[i] ^ crypto.step8(0, false));
+            const uint8_t plain_parity = static_cast<uint8_t>(crypto.parity_keystream_bit() ^ ba_parity[i]);
+            if (Crypto1Local::oddparity8(at2[i]) != plain_parity) {
+                char pmsg[48];
+                std::snprintf(pmsg, sizeof(pmsg), "FAIL: parity mismatch byte %d", i);
+                hexlog.log_event(auth_label, pmsg);
+                hexlog.log_rx(auth_label, at2, 4);  // partial AT decrypt for inspection
+                return false;
+            }
+        }
+
+        if (std::memcmp(at2, expected_at_bytes, sizeof(at2)) != 0) {
+            hexlog.log_rx(auth_label, at2, 4);
+            hexlog.log_event(auth_label, "FAIL: AT mismatch suc3");
+            return false;
+        }
+
+        hexlog.log_event(auth_label, "OK");
+        return true;
+    }
+
+    bool st25r_mfc_read_block(Crypto1Local &crypto, uint8_t block, std::array<uint8_t, 16> &out)
+    {
+        uint8_t rx_len = 16;
+        uint8_t rx[16] = {0};
+        const uint8_t cmd[2] = {0x30, block};
+        if (!st25r_mfc_transceive_encrypted(crypto, rx, rx_len, cmd, sizeof(cmd), 40, true, true) || rx_len != 16) {
+            return false;
+        }
+        std::copy(rx, rx + 16, out.begin());
+        return true;
+    }
+
+    // Key-authenticated MIFARE Classic dump over the SPI ST25R3916 (software
+    // crypto1). Probes each sector with the default + user key dictionary, then
+    // reads every block of the sectors whose key was found. Blocks that cannot
+    // be authenticated/read are returned as 16 zero bytes so the block index
+    // layout stays stable for the UI. Returns true if at least one block read.
+    bool scan_and_dump_mfc(const std::vector<std::string> *key_hex_list,
+                           I2cCardInfo *out_info,
+                           std::vector<std::vector<uint8_t>> *out_blocks,
+                           std::string *error)
+    {
+#if defined(__linux__)
+        if (fd_ < 0) {
+            if (error) *error = "SPI device not open";
+            return false;
+        }
+
+        std::vector<uint8_t> uid;
+        uint8_t sak = 0;
+        if (!st25r_nfca_select_uid(uid, sak) || uid.empty()) {
+            if (error) *error = "MFC select failed";
+            set_rf_field(false);
+            return false;
+        }
+
+        const std::string selected_uid = hex_compact(uid.data(), uid.size());
+
+        auto uid_colon = [](const std::vector<uint8_t> &u) {
+            std::string s;
+            char hb[4];
+            for (size_t i = 0; i < u.size(); ++i) {
+                std::snprintf(hb, sizeof(hb), "%02X", u[i]);
+                if (i) s += ':';
+                s += hb;
+            }
+            return s;
+        };
+
+        const int sector_count = mfc_sector_count_from_sak_tag(sak, std::string());
+        const int block_count = (sector_count == 40) ? 256 : (sector_count == 5 ? 20 : 64);
+        const char *proto = (sector_count == 40) ? "MFC4K" : (sector_count == 5 ? "MFCMini" : "MFC1K");
+
+        if (out_info) {
+            out_info->valid = true;
+            out_info->protocol = proto;
+            out_info->uid = uid_colon(uid);
+            char sb[4];
+            std::snprintf(sb, sizeof(sb), "%02X", sak);
+            out_info->sak_hex = sb;
+        }
+
+        if (!out_blocks) {
+            set_rf_field(false);
+            return true;  // detect only
+        }
+
+        std::vector<std::array<uint8_t, 6>> auth_keys = mfc_default_keys();
+        append_external_mfc_keys(auth_keys, key_hex_list);
+
+        auto select_same_card = [&]() -> bool {
+            std::vector<uint8_t> su;
+            uint8_t ss = 0;
+            if (!st25r_nfca_select_uid(su, ss)) return false;
+            return hex_compact(su.data(), su.size()) == selected_uid;
+        };
+
+        auto authenticate_after_select = [&](uint8_t auth_cmd,
+                                             int trailer_block,
+                                             const std::array<uint8_t, 6> &key,
+                                             Crypto1Local &crypto) -> bool {
+            std::vector<uint8_t> su;
+            uint8_t ss = 0;
+            if (!st25r_nfca_select_uid(su, ss)) return false;
+            if (hex_compact(su.data(), su.size()) != selected_uid) return false;
+            return st25r_mfc_authenticate(auth_cmd, static_cast<uint8_t>(trailer_block), key, su, crypto);
+        };
+
+        struct SectorAuthPlan {
+            bool valid = false;
+            uint8_t auth_cmd = 0x60;
+            std::array<uint8_t, 6> key{};
+        };
+        std::vector<SectorAuthPlan> sector_auth(static_cast<size_t>(sector_count));
+
+        bool any_auth_ok = false;
+        int first_failed_sector = -1;
+
+        // Phase 1: probe keys per sector.
+        for (int sector = 0; sector < sector_count; ++sector) {
+            const int trailer_block = mfc_sector_trailer_block(sector);
+            for (const auto &k : auth_keys) {
+                Crypto1Local probe;
+                if (authenticate_after_select(0x60, trailer_block, k, probe)) {
+                    sector_auth[static_cast<size_t>(sector)] = {true, 0x60, k};
+                    any_auth_ok = true;
+                    break;
+                }
+                if (authenticate_after_select(0x61, trailer_block, k, probe)) {
+                    sector_auth[static_cast<size_t>(sector)] = {true, 0x61, k};
+                    any_auth_ok = true;
+                    break;
+                }
+            }
+            if (!sector_auth[static_cast<size_t>(sector)].valid && first_failed_sector < 0) {
+                first_failed_sector = sector;
+            }
+        }
+
+        out_blocks->assign(static_cast<size_t>(block_count), std::vector<uint8_t>(16, 0x00));
+        bool any_block_ok = false;
+
+        // Phase 2: read every block of each authenticated sector.
+        for (int sector = 0; sector < sector_count; ++sector) {
+            const auto &plan = sector_auth[static_cast<size_t>(sector)];
+            if (!plan.valid) continue;
+
+            const int first_block = mfc_sector_first_block(sector);
+            const int sector_blocks = mfc_sector_block_count(sector);
+            const int trailer_block = mfc_sector_trailer_block(sector);
+
+            Crypto1Local crypto;
+            if (!authenticate_after_select(plan.auth_cmd, trailer_block, plan.key, crypto)) continue;
+
+            for (int i = 0; i < sector_blocks; ++i) {
+                const int block = first_block + i;
+                std::array<uint8_t, 16> data{};
+                if (st25r_mfc_read_block(crypto, static_cast<uint8_t>(block), data)) {
+                    if (block >= 0 && block < block_count) {
+                        (*out_blocks)[static_cast<size_t>(block)].assign(data.begin(), data.end());
+                        any_block_ok = true;
+                    }
+                }
+            }
+        }
+
+        set_rf_field(false);
+
+        if (!any_block_ok) {
+            if (error) {
+                if (!any_auth_ok) {
+                    char msg[96];
+                    if (first_failed_sector >= 0) {
+                        std::snprintf(msg, sizeof(msg),
+                                      "MFC auth failed on sector %d (default/known keys exhausted)",
+                                      first_failed_sector);
+                    } else {
+                        std::snprintf(msg, sizeof(msg), "MFC auth failed (default/known keys exhausted)");
+                    }
+                    *error = msg;
+                } else {
+                    *error = "MFC read failed after auth";
+                }
+            }
+            return false;
+        }
+        return true;
+#else
+        if (error) *error = "SPI not supported";
+        return false;
+#endif
+    }
+
+    static std::vector<std::array<uint8_t, 6>> mfc_default_keys()
+    {
+        return {
+            {{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}},
+            {{0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+            {{0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}},
+            {{0xA5, 0xA4, 0xA3, 0xA2, 0xA1, 0xA0}},
+            {{0x89, 0xEC, 0xA9, 0x7F, 0x8C, 0x2A}},
+            {{0x5C, 0x8F, 0xF9, 0x99, 0x0D, 0xA2}},
+            {{0x75, 0xCC, 0xB5, 0x9C, 0x9B, 0xED}},
+            {{0xD0, 0x1A, 0xFE, 0xEB, 0x89, 0x0A}},
+            {{0x4B, 0x79, 0x1B, 0xEA, 0x7B, 0xCC}},
+            {{0x26, 0x12, 0xC6, 0xDE, 0x84, 0xCA}},
+            {{0x70, 0x7B, 0x11, 0xFC, 0x14, 0x81}},
+            {{0x03, 0xF9, 0x06, 0x76, 0x46, 0xAE}},
+            {{0x23, 0x52, 0xC5, 0xB5, 0x6D, 0x85}},
+            {{0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7}},
+            {{0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5}},
+            {{0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5}},
+            {{0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5}},
+            {{0x4D, 0x3A, 0x99, 0xC3, 0x51, 0xDD}},
+            {{0x1A, 0x98, 0x2C, 0x7E, 0x45, 0x9A}},
+            {{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}},
+            {{0xFA, 0xFA, 0xFA, 0xFA, 0xFA, 0xFA}},
+            {{0xFB, 0xFB, 0xFB, 0xFB, 0xFB, 0xFB}},
+        };
+    }
 };
 
 } // namespace nfc_app

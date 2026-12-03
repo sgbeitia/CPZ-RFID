@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.3-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.1.4-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.3-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.3-1_arm64.deb`.
+Manual install: copy `release/rfid_0.1.4-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.4-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -34,14 +34,16 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 | **PN532 Module** | UART | ✅ | ✅ MFC/NTAG/15693 | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | **M5 NFC Unit** | I²C (0x50) | ✅ | ✅ MFC/NTAG/15693 | ✅ Gen1A/3 | ✅ ISO14443A/B/15693/MFC | ❌ | ❌ | ❌ | ✅ |
 | **Grove NFC** | I²C (0x48) | ✅ | ✅ MFC/NTAG/15693/FeliCa | ❌ | ✅ NTAG/MFC1K/15693 | ❌ | ❌ | ❌ | ✅ |
-| **M5 NFC CAP** | SPI (spidev) | ✅ | ✅ NTAG/MFU, MFC (Gen1A magic only) | ✅ Gen1A | ✅ ISO14443A | ❌ | ❌ | ❌ | ✅ |
+| **M5 NFC CAP** | SPI (spidev) | ✅ | ✅ NTAG/MFU, MFC (key auth + Gen1A) | ✅ Gen1A | ✅ ISO14443A | ❌ | ❌ | ❌ | ✅ |
 | **UHF Reader** | USB (1A86:FE1C) | ✅ | ✅ Continuous scan | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
 
-> **M5 NFC CAP + MIFARE Classic:** the CAP reader (ST25R3916 over SPI) currently
-> dumps a MIFARE Classic only if it is a magic **Gen1A** card. Key-authenticated
-> (crypto1) dumps of standard MFC cards are implemented for the **NFC Unit (I²C)**
-> and **PN532**, not for the CAP yet. NTAG/MIFARE Ultralight and ISO15693 dump
-> normally on the CAP.
+> **M5 NFC CAP + MIFARE Classic:** the CAP reader (ST25R3916 over SPI) dumps a
+> standard MIFARE Classic via software **crypto1 key authentication**, probing
+> the default/known key dictionary plus any keys in the user key list; sectors
+> whose key is found are read block by block. If no key authenticates and the
+> card is a magic **Gen1A**, it falls back to the magic backdoor. For cards with
+> non-default keys, add the keys (key list) or recover them first (MFKey). NTAG/
+> MIFARE Ultralight and ISO15693 dump normally on the CAP.
 
 ## Supported Protocols & Operations
 

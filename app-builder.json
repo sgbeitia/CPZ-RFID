@@ -1,6 +1,6 @@
 {
   "package_name": "rfid",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "app_name": "RFID",
   "bin_name": "M5CardputerZero-RFID",
   "icon": "share/images/ic_rfid.png",
