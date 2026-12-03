@@ -130,6 +130,13 @@ Output:
 - `dist/M5CardputerZero-RFID` — main app binary
 - `dist_mfkey/mfkey32v2`, `dist_mfkey/mfkey64` — helper tools
 
+### Cross-build on Linux (x86_64 → arm64)
+
+`tools/cross_build.sh [work_dir]` clones the `CardputerZero/launcher` monorepo
+(SDK + `projects/` layout), copies this checkout into `projects/RFID`, builds
+with the aarch64 toolchain against the device sysroot, compiles the
+`mfkey32v2`/`mfkey64` helpers and produces `build/rfid_*_arm64.deb`.
+
 ## Package as .deb
 
 ```bash
