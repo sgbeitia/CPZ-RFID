@@ -322,14 +322,58 @@ private:
             while (static_cast<int>(lines_.size()) > MAX_LINES)
                 lines_.pop_front();
         }
-        // Write to file outside lock to avoid blocking callers.
-        const std::string path = today_file_with_prefix(prefix);
-        FILE *f = std::fopen(path.c_str(), "a");
-        if (f) {
-            std::fprintf(f, "%s\n", line.c_str());
-            std::fclose(f);
-        }
+        write_file_line(prefix, line);
     }
+
+    // Append one line to today's log file. The FILE* is kept open and only
+    // re-opened when the mode prefix or the date changes: opening, creating
+    // directories and closing the file for every SPI frame used to saturate
+    // the SD card and stall the app. Files are capped at kMaxFileBytes so a
+    // long emulation session cannot fill the storage.
+    void write_file_line(const std::string &prefix, const std::string &line)
+    {
+        std::lock_guard<std::mutex> fl(file_mutex_);
+        const std::string key = prefix + "|" + today_date_string();
+        if (!file_ || key != file_key_) {
+            if (file_) { std::fclose(file_); file_ = nullptr; }
+            file_key_ = key;
+            file_capped_ = false;
+            const std::string path = today_file_with_prefix(prefix);
+            file_ = std::fopen(path.c_str(), "a");
+            if (!file_) return;
+            // Line buffered: one write() per line, data survives a crash.
+            std::setvbuf(file_, nullptr, _IOLBF, 4096);
+        }
+        if (file_capped_) return;
+        const long pos = std::ftell(file_);
+        if (pos >= 0 && pos > kMaxFileBytes) {
+            std::fprintf(file_, "[log file size limit reached; further lines only kept in memory]\n");
+            file_capped_ = true;
+            return;
+        }
+        std::fprintf(file_, "%s\n", line.c_str());
+    }
+
+    static std::string today_date_string()
+    {
+        time_t t = time(nullptr);
+        struct tm tm_info;
+#ifndef _WIN32
+        localtime_r(&t, &tm_info);
+#else
+        localtime_s(&tm_info, &t);
+#endif
+        char date[16];
+        std::snprintf(date, sizeof(date), "%04d-%02d-%02d",
+                      tm_info.tm_year + 1900, tm_info.tm_mon + 1, tm_info.tm_mday);
+        return date;
+    }
+
+    static constexpr long kMaxFileBytes = 16L * 1024L * 1024L;
+    std::mutex file_mutex_;
+    FILE *file_ = nullptr;
+    std::string file_key_;
+    bool file_capped_ = false;
 };
 
 // ── LoggingTransport ─────────────────────────────────────────────────────────

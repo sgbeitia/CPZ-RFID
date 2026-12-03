@@ -152,6 +152,34 @@ ssh pi@<device-ip> "echo pi | sudo -S dpkg -i /tmp/rfid_0.1-m5stack1_arm64.deb"
 - Binary: `/usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 - Helper tools: `/usr/share/APPLaunch/apps/rfid/bin/`
 
+## M5 NFC CAP on a shared SPI bus (CC1101 combo CAPs)
+
+The ST25R3916 of the M5 NFC CAP is expected on `/dev/spidev0.2`. Other chip
+selects on the same bus may belong to another chip, e.g. the CC1101 sub-GHz
+radio of a combo CAP. To avoid reconfiguring that chip by mistake:
+
+- When `/dev/spidev0.2` exists, only that node is offered as an NFC endpoint.
+- The probe reads `IC_IDENTITY` first and only writes ST25R3916 registers once
+  the chip has been identified (blind init is only tried on `spidev0.2`).
+- RST/BSS/IRQ GPIOs (26/22/23) are only claimed for `spidev0.2`.
+- The 5VOUT polarity "auto-flip" (which briefly removed CAP power) is off.
+- The CAP connect runs in a background thread, so the UI and ESC-to-exit stay
+  responsive.
+
+Environment overrides (all optional):
+
+| Variable | Default | Effect |
+|----------|---------|--------|
+| `NFC_SPI_LIST_ALL=1` | off | List every `/dev/spidev*` node, not only `spidev0.2` |
+| `NFC_SPI_BLIND_PROBE_INIT=1` | off | Allow the blind SET_DEFAULT/IO_CONF2 probe on other spidev nodes |
+| `NFC_SPI_CTRL_ENABLE=1` | only `spidev0.2` | Claim RST/BSS/IRQ GPIOs |
+| `NFC_SPI_LORA_COMPAT_PROFILE=1` | off | Legacy manual-BSS (SPI_NO_CS) profile on non-`spidev0.2` nodes |
+| `NFC_SPI_5VOUT_AUTO_FLIP=1` | off | Legacy 5VOUT polarity auto-flip when no PI4IO is found |
+| `NFC_SPI_ECHO_TEST=1` | only `spidev0.2` | Run the MOSI/MISO echo diagnostic on failure |
+
+Raw SPI register polling (FIFO waits, listener loop) is no longer written to
+the hex log; log files are kept open and capped at 16 MB per day and mode.
+
 ## Notes
 
 - NFC storage and key files are persisted under `~/rfid/` (or `hal_path_data_dir()`).

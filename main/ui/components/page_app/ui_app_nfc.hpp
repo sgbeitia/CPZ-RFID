@@ -83,10 +83,18 @@ public:
 
     ~UINfcPage()
     {
+        // Stop the UI timer first so no callback runs during teardown.
+        if (ui_timer_) { lv_timer_delete(ui_timer_); ui_timer_ = nullptr; }
+        // UI-side worker threads call into service_ and touch members of this
+        // page: wait for them before anything is destroyed (they used to be
+        // detached and could run on a deleted object after exit).
+        if (grovenfc_emu_thread_.joinable()) grovenfc_emu_thread_.join();
+        if (nfcunit_write_thread_.joinable()) nfcunit_write_thread_.join();
         (void)service_.grovenfc_deactivate();
         (void)service_.stop_pn532_ndef_emulation();
         (void)service_.spi_stop_listener();
-        if (ui_timer_) lv_timer_delete(ui_timer_);
+        // service_ is destroyed after this body; its destructor cancels and
+        // joins the remaining device workers.
     }
 
 private:
@@ -214,6 +222,11 @@ private:
     std::string write_progress_bar_;   // "....x..." per-block result chars
     int write_progress_total_ = 0;     // total blocks to write
     std::thread nfcunit_write_thread_;
+    // GroveNFC / NFC Unit deferred emulation start (joined, never detached)
+    std::thread grovenfc_emu_thread_;
+    // Async SPI (M5 NFC CAP) connect in progress
+    bool spi_connect_pending_ = false;
+    bool spi_connect_scan_after_ = false;
     // Hex log overlay scroll offset (line index from top)
     int hex_log_scroll_ = 0;
     // UID Changer state
@@ -386,6 +399,7 @@ private:
         if (self->pending_usb_connect_) {
             self->perform_pending_usb_connect();
         }
+        self->poll_spi_connect_result();
         self->consume_nfcunit_emu_autostart_result();
         self->poll_nfcunit_write_result();
         self->process_nfc_automation_command();
@@ -1093,6 +1107,7 @@ private:
 
             const auto connect_ep = service_.current_endpoint();
             scan_log_lines_.push_back("> Connect " + connect_ep.label.substr(0, 22) + "...");
+            if (begin_spi_connect_async(true)) return;
             const bool ok = service_.connect_current();
             const auto conn2 = service_.connection_state();
             if (!ok) {
@@ -1188,6 +1203,55 @@ private:
         render_all();
     }
 
+    // Start connecting the current endpoint in the background when it is the
+    // SPI CAP (slow probe). Returns false for other transports so the caller
+    // keeps its synchronous path. The result is handled by
+    // poll_spi_connect_result() from the UI timer.
+    bool begin_spi_connect_async(bool scan_after)
+    {
+        if (service_.current_endpoint().kind != nfc_app::TransportKind::SpiBus) return false;
+        if (spi_connect_pending_ || !service_.start_connect_current_async()) {
+            ui_message_ = "Connecting...";
+            return true;
+        }
+        spi_connect_pending_ = true;
+        spi_connect_scan_after_ = scan_after;
+        ui_message_ = "Connecting SPI...";
+        render_all();
+        return true;
+    }
+
+    void poll_spi_connect_result()
+    {
+        if (!spi_connect_pending_) return;
+        bool ok = false;
+        if (!service_.take_connect_result(&ok)) return;
+        spi_connect_pending_ = false;
+        const auto conn2 = service_.connection_state();
+        // connect_current() reports success once the endpoint is selected even
+        // if the ST25R3916 probe failed; treat that as a failed connect here so
+        // no scan is started against a missing chip.
+        if (!ok || conn2.device_kind == nfc_app::DeviceKind::NotConnected) {
+            scan_log_lines_.push_back("ERR " + compact_read_connection_detail(conn2));
+            ui_message_ = "Connect failed";
+            render_all();
+            return;
+        }
+        scan_log_lines_.push_back("OK  " + compact_read_connection_detail(conn2));
+        scan_log_lines_.push_back(supported_protocols_text());
+        ui_message_ = std::string("Connected: ") + nfc_app::to_string(conn2.device_kind);
+        if (spi_connect_scan_after_) {
+            scan_log_lines_.push_back("> Scan card...");
+            if (service_.start_scan()) {
+                ui_message_ = "Scanning...";
+            } else {
+                const auto state = service_.scan_state();
+                ui_message_ = state.error.empty() ? "Scan failed" : state.error;
+            }
+        }
+        render_all();
+    }
+
     void start_nfcunit_emu_autostart_async()
     {
         {
@@ -1221,7 +1285,8 @@ private:
             if (conn.connected && (kind == nfc_app::DeviceKind::GroveNFC ||
                                    kind == nfc_app::DeviceKind::NFCUnit)) {
                 const auto proto = service_.current_emulator_protocol();
-                std::thread([this, proto]() {
+                if (grovenfc_emu_thread_.joinable()) grovenfc_emu_thread_.join();
+                grovenfc_emu_thread_ = std::thread([this, proto]() {
                     std::string emuErr;
                     bool ok = service_.grovenfc_activate(proto, 0, &emuErr);
                     grovenfc_emu_result_ok_ = ok;
@@ -1229,7 +1294,7 @@ private:
                         ? (std::string("> EMU auto: ") + nfc_app::to_string(proto))
                         : (std::string("ERR EMU auto: ") + (emuErr.empty() ? "failed" : emuErr));
                     grovenfc_emu_result_ready_ = true;
-                }).detach();
+                });
             }
         }
         if (grovenfc_emu_result_ready_) {
@@ -1296,6 +1361,7 @@ private:
         nfcunit_write_result_msg_ = "Writing...";
         ui_message_ = "Writing: ";
 
+        if (nfcunit_write_thread_.joinable()) nfcunit_write_thread_.join();
         nfcunit_write_thread_ = std::thread([this, rec]() {
             std::string err;
             std::function<void(const std::string &)> progress_cb = [this](const std::string &line) {
@@ -1306,7 +1372,6 @@ private:
             nfcunit_write_result_ok_ = ok;
             nfcunit_write_result_msg_ = ok ? "Write complete" : ("Write failed: " + err);
         });
-        nfcunit_write_thread_.detach();
     }
 
     void update_write_progress(const std::string &line)
@@ -1376,6 +1441,7 @@ private:
         nfcunit_write_result_msg_ = "Writing...";
         ui_message_ = "Writing: ";
 
+        if (nfcunit_write_thread_.joinable()) nfcunit_write_thread_.join();
         nfcunit_write_thread_ = std::thread([this, rec]() {
             std::string err;
             std::function<void(const std::string &)> progress_cb = [this](const std::string &line) {
@@ -1386,7 +1452,6 @@ private:
             nfcunit_write_result_ok_ = ok;
             nfcunit_write_result_msg_ = ok ? "Write complete" : ("Write failed: " + err);
         });
-        nfcunit_write_thread_.detach();
     }
 
     static std::string trim_ascii(const std::string &in)
@@ -3613,6 +3678,11 @@ private:
                 if (conn0.connected) service_.disconnect();
                 const auto connect_ep = service_.current_endpoint();
                 scan_log_lines_.push_back("> Connect " + connect_ep.label.substr(0, 22) + "...");
+                if (begin_spi_connect_async(false)) {
+                    modal_ = Modal::None;
+                    modal_idx_ = 0;
+                    break;
+                }
                 const bool ok = service_.connect_current();
                 const auto conn2 = service_.connection_state();
                 if (!ok) {
@@ -3685,6 +3755,7 @@ private:
 
                     modal_ = Modal::None;
                     scan_log_lines_.push_back("> Connect " + ep.label.substr(0, 22) + "...");
+                    if (begin_spi_connect_async(true)) break;
                     const bool ok = service_.connect_current();
                     const auto conn2 = service_.connection_state();
                     if (!ok) {
@@ -4062,6 +4133,7 @@ private:
                 scan_log_lines_.clear();
                 log_scroll_offset_ = 0;
                 scan_log_lines_.push_back("> Connect " + selected_ep.label.substr(0, 22) + "...");
+                if (begin_spi_connect_async(false)) break;
                 render_all();
                 const bool ok = service_.connect_current();
                 const auto conn2 = service_.connection_state();

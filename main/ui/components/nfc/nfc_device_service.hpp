@@ -117,8 +117,10 @@ public:
             }
 
             // SPI/I2C endpoints are often on-demand; synthesize when not enumerated.
+            // Not for SPI: a stale saved spidev may be a non-NFC chip (CC1101);
+            // fall back to the enumerated (filtered) SPI endpoints instead.
             if (!restored &&
-                (saved_kind == TransportKind::SpiBus || saved_kind == TransportKind::I2cBus) &&
+                saved_kind == TransportKind::I2cBus &&
                 !saved_path.empty()) {
                 TransportEndpoint ep;
                 ep.kind  = saved_kind;
@@ -149,19 +151,93 @@ public:
 
     ~NfcDeviceService()
     {
+        // Every std::thread member must be joined here: destroying a joinable
+        // std::thread (even one whose function already returned) calls
+        // std::terminate(), which aborted the app on exit after a write or an
+        // EMU dump and left the last frame frozen on screen.
         stop_uhf_continuous_scan();
+        stop_background_workers();
+        stop_nfcunit_emulation_worker(false);
+        stop_spi_emulation_worker(true);
+        stop_pn532_ndef_emulation();
+        join_thread(uart_test_thread_);
+        join_thread(probe_thread_);
+        disconnect();
+    }
+
+    // Cancel and join every background worker that may be using the current
+    // transport / I2C / SPI device. Call it WITHOUT mutex_ held before the
+    // device objects are replaced or destroyed; otherwise a worker keeps a raw
+    // pointer to a deleted device (use-after-free).
+    void stop_background_workers(bool wait_connect = true)
+    {
+        // The async connect worker itself calls this with wait_connect=false:
+        // it must never read or join its own std::thread object.
+        if (wait_connect) join_thread(connect_thread_);
+        cancel_scan_.store(true);
+        cancel_uhf_scan_.store(true);
+        cancel_emu_probe_.store(true);
+        cancel_emu_dump_.store(true);
+        cancel_hw_write_.store(true);
         cancel_hw_upload_.store(true);
         cancel_hw_mfkey_.store(true);
-        if (nfc_unit_emu_start_thread_.joinable()) nfc_unit_emu_start_thread_.join();
-        stop_nfcunit_emulation_worker(false);
-        stop_spi_emulation_worker(false);
-        stop_pn532_ndef_emulation();
-        if (uart_test_thread_.joinable()) uart_test_thread_.join();
-        if (hw_upload_thread_.joinable()) hw_upload_thread_.join();
-        if (scan_thread_.joinable()) scan_thread_.join();
-        if (probe_thread_.joinable()) probe_thread_.join();
-        if (emu_probe_thread_.joinable()) emu_probe_thread_.join();
-        disconnect();
+        join_thread(scan_thread_);
+        join_thread(emu_probe_thread_);
+        join_thread(emu_dump_thread_);
+        join_thread(hw_write_thread_);
+        join_thread(hw_upload_thread_);
+        join_thread(hw_mfkey_thread_);
+        join_thread(nfc_unit_emu_start_thread_);
+        cancel_scan_.store(false);
+        cancel_uhf_scan_.store(false);
+        cancel_emu_probe_.store(false);
+        cancel_emu_dump_.store(false);
+        cancel_hw_write_.store(false);
+        cancel_hw_upload_.store(false);
+        cancel_hw_mfkey_.store(false);
+    }
+
+    // ── Asynchronous connect (keeps the LVGL thread responsive) ─────────────
+    // Opening the M5 NFC CAP (power gate, reset pulse, SPI probe) takes a
+    // noticeable time; running it on the UI thread froze the screen and made
+    // ESC-to-exit unresponsive. The UI starts it here and polls the result.
+    bool start_connect_current_async()
+    {
+        {
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            if (connect_running_) return false;
+            connect_running_ = true;
+            connect_has_result_ = false;
+            connect_ok_ = false;
+        }
+        join_thread(connect_thread_);
+        connect_thread_ = std::thread([this]() {
+            const bool ok = connect_current_impl();
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            connect_ok_ = ok;
+            connect_has_result_ = true;
+            connect_running_ = false;
+        });
+        return true;
+    }
+
+    bool connect_running() const
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        return connect_running_;
+    }
+
+    // Returns true exactly once when an async connect has finished.
+    bool take_connect_result(bool *ok)
+    {
+        {
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            if (!connect_has_result_) return false;
+            connect_has_result_ = false;
+            if (ok) *ok = connect_ok_;
+        }
+        join_thread(connect_thread_);
+        return true;
     }
 
     // ── Hardware EMU slot probe (PN532Killer) ────────────────────────────────
@@ -710,6 +786,7 @@ public:
     // Select a specific SPI endpoint for connection.
     void select_spi_endpoint(const TransportEndpoint &ep)
     {
+        stop_background_workers();
         std::lock_guard<std::mutex> lock(mutex_);
         if (transport_) { transport_->close(); transport_.reset(); }
         connection_ = ConnectionState{};
@@ -730,6 +807,7 @@ public:
     // already in the cached list (e.g. from an on-demand scan), it is appended.
     void select_i2c_endpoint(const TransportEndpoint &ep)
     {
+        stop_background_workers();
         std::lock_guard<std::mutex> lock(mutex_);
         // Disconnect current transport first
         if (transport_) { transport_->close(); transport_.reset(); }
@@ -797,6 +875,7 @@ public:
     // Does NOT auto-connect; just selects the endpoint and returns.
     bool cycle_device_mode(std::string *status = nullptr)
     {
+        stop_background_workers();
         // Save current path so we can restore stable selection after re-enumeration
         std::string current_path;
         TransportKind current_kind = TransportKind::UsbSerial;
@@ -884,6 +963,7 @@ public:
     // then auto-connect and probe the selected device.
     bool cycle_transport_mode(std::string *status = nullptr)
     {
+        stop_background_workers();
         refresh_endpoints();
 
         TransportEndpoint selected;
@@ -965,8 +1045,49 @@ public:
 
     bool connect_current()
     {
+        join_thread(connect_thread_);
+        return connect_current_impl();
+    }
+
+private:
+    bool connect_current_impl()
+    {
+        stop_background_workers(false);
+        // Emulation / sniff workers also hold raw device pointers; stop them
+        // before the devices are replaced below.
+        stop_spi_emulation_worker(true);
+        stop_nfcunit_emulation_worker(false);
+        stop_nfcunit_mfkey_sniffer(false);
+
+        // The SPI CAP probe is slow (power gate, reset pulse, mode probing).
+        // Run it before taking mutex_ so the UI can keep calling
+        // connection_state()/scan_state() while it runs.
+        bool pre_spi_tried = false;
+        std::string pre_spi_path;
+        std::unique_ptr<NfcSpiDevice> pre_spi;
+        std::string pre_spi_error;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (endpoints_.empty()) return false;
+            if (selected_endpoint_ >= 0 && selected_endpoint_ < static_cast<int>(endpoints_.size()) &&
+                endpoints_[selected_endpoint_].kind == TransportKind::SpiBus) {
+                pre_spi_tried = true;
+                pre_spi_path = endpoints_[selected_endpoint_].path;
+                // Release the previous device first so its GPIO lines and
+                // spidev fd are free for the new open().
+                spi_device_.reset();
+            }
+        }
+        if (pre_spi_tried) {
+            pre_spi = std::make_unique<NfcSpiDevice>();
+            if (!pre_spi->open(pre_spi_path, &pre_spi_error)) pre_spi.reset();
+        }
+
         std::lock_guard<std::mutex> lock(mutex_);
         if (endpoints_.empty()) return false;
+        if (selected_endpoint_ < 0 || selected_endpoint_ >= static_cast<int>(endpoints_.size())) {
+            selected_endpoint_ = 0;
+        }
 
         TransportEndpoint open_endpoint = endpoints_[selected_endpoint_];
         std::string error;
@@ -1344,9 +1465,17 @@ public:
                 }
             }
         } else if (connection_.endpoint.kind == TransportKind::SpiBus) {
-            spi_device_ = std::make_unique<NfcSpiDevice>();
             std::string spi_error;
-            if (!spi_device_->open(connection_.endpoint.path, &spi_error)) {
+            bool spi_ok = false;
+            if (pre_spi_tried && connection_.endpoint.path == pre_spi_path) {
+                spi_device_ = std::move(pre_spi);
+                spi_error = pre_spi_error;
+                spi_ok = (spi_device_ != nullptr);
+            } else {
+                spi_device_ = std::make_unique<NfcSpiDevice>();
+                spi_ok = spi_device_->open(connection_.endpoint.path, &spi_error);
+            }
+            if (!spi_ok) {
                 connection_.connected = false;
                 connection_.device_kind = DeviceKind::NotConnected;
                 connection_.detail = "SPI open failed: " + spi_error;
@@ -1387,8 +1516,10 @@ public:
         return true;
     }
 
+public:
     void disconnect()
     {
+        stop_background_workers();
         stop_nfcunit_emulation_worker(false);
         stop_spi_emulation_worker(true);
         stop_nfcunit_mfkey_sniffer(false);
@@ -2359,10 +2490,21 @@ public:
 
     bool start_scan()
     {
+        join_thread(connect_thread_);
+        {
+            // Check BEFORE joining: joining a running scan from the UI thread
+            // blocked the whole interface until the scan finished.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scan_.running) return false;
+        }
         stop_pn532_ndef_emulation();
         stop_nfcunit_emulation_worker(false);
         stop_nfcunit_mfkey_sniffer(true);
-        if (scan_thread_.joinable()) scan_thread_.join();
+        // Never drive the ST25R3916 from the scan thread while the SPI
+        // listener (emulation) worker is also using it.
+        stop_spi_emulation_worker(true);
+        join_thread(scan_thread_);
+        cancel_scan_.store(false);
         cancel_uhf_scan_.store(false);
         // Cancel any running EMU probe/dump threads to avoid racing set_work_mode calls
         cancel_emu_probe_.store(true);
@@ -3181,6 +3323,13 @@ public:
 
     bool hw_start_mfkey_async(bool with_card)
     {
+        {
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            if (hw_mfkey_running_) return false;
+        }
+        // Joinable (not detached) so the destructor can wait for it instead of
+        // leaving it running on a destroyed object.
+        join_thread(hw_mfkey_thread_);
         std::lock_guard<std::mutex> lk(pending_log_mutex_);
         if (hw_mfkey_running_) return false;
         cancel_hw_mfkey_.store(false);
@@ -3190,7 +3339,6 @@ public:
         hw_mfkey_thread_ = std::thread([this, with_card]() {
             perform_hw_mfkey(with_card);
         });
-        hw_mfkey_thread_.detach();
         return true;
     }
 
@@ -6246,7 +6394,8 @@ private:
             {
                 auto deadline = std::chrono::steady_clock::now()
                                 + std::chrono::seconds(4);
-                while (!real_ok && std::chrono::steady_clock::now() < deadline) {
+                while (!real_ok && !cancel_scan_.load() &&
+                       std::chrono::steady_clock::now() < deadline) {
                     tag = TagInfo{};
                     real_ok = client.in_list_passive_target_iso14443a(&tag, &error);
                     if (!real_ok)
@@ -7243,6 +7392,11 @@ private:
     std::map<ProtocolKind, int> selected_slot_by_protocol_;
     std::map<ProtocolKind, std::vector<EmulatorSlotRecord>> emulator_slots_by_protocol_;
     std::thread scan_thread_;
+    std::atomic<bool> cancel_scan_{false};
+    std::thread connect_thread_;
+    bool connect_running_ = false;      // guarded by pending_log_mutex_
+    bool connect_has_result_ = false;   // guarded by pending_log_mutex_
+    bool connect_ok_ = false;           // guarded by pending_log_mutex_
     std::thread probe_thread_;
     std::thread emu_probe_thread_;
     std::atomic<bool> cancel_emu_probe_{false};
@@ -7314,6 +7468,12 @@ private:
     bool hw_write_ok_       = false;          // guarded by pending_log_mutex_
     std::string hw_write_error_;              // guarded by pending_log_mutex_
     Pn532NdefState pn532_ndef_;
+
+    // Join a worker unless it is the calling thread (avoids self-join).
+    static void join_thread(std::thread &t)
+    {
+        if (t.joinable() && t.get_id() != std::this_thread::get_id()) t.join();
+    }
 
     void finish_uart_test(const std::string &result)
     {

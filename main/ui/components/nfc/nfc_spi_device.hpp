@@ -145,8 +145,11 @@ public:
         // ST25R3916 SPI spec: CPOL=0/CPHA=1 = SPI_MODE_1, 5 MHz max, CS kernel-managed.
         // Read format: [CMD_BYTE | ADDR, 0x00] → rx[1] is the register value (no extra dummy).
         const bool is_st25r_spidev = (spidev_path.find("spidev0.2") != std::string::npos);
+        // Other spidev nodes on the CAP bus may belong to a different chip
+        // (e.g. a CC1101 sub-GHz radio). Do not drive manual chip-select /
+        // control GPIOs there unless explicitly requested.
         lora_compat_profile_ = is_st25r_spidev ? false
-            : (parse_env_int("NFC_SPI_LORA_COMPAT_PROFILE", 1) != 0);
+            : (parse_env_int("NFC_SPI_LORA_COMPAT_PROFILE", 0) != 0);
         strict_probe_profile_ = is_st25r_spidev ? true
             : (parse_env_int("NFC_SPI_STRICT_PROFILE", lora_compat_profile_ ? 1 : 0) != 0);
         bss_wait_before_transfer_ = (parse_env_int("NFC_SPI_BSS_WAIT_BEFORE_XFER", 0) != 0);
@@ -229,9 +232,17 @@ public:
 
         bool opened = false;
         bool expanded_probe = false;
+        // Probe writes (SET_DEFAULT, IO_CONF2) are only sent once a read-only
+        // IC_IDENTITY read confirms an ST25R3916 is answering. Writing blindly
+        // to a foreign SPI slave is dangerous: on a CC1101 the frame
+        // [0x01, 0x04] programs IOCFG1 (GDO1 shares the SO/MISO pin), which
+        // makes the CC1101 drive MISO even while deselected and corrupts every
+        // later transfer on the shared bus until it is power-cycled.
+        const bool probe_init_enabled = parse_env_int("NFC_SPI_FLIPPER_PROBE_INIT", 1) != 0;
         auto run_probe = [&](const std::vector<uint8_t> &modes,
                              const std::vector<uint32_t> &speeds,
-                             const std::vector<bool> &dummy_opts) -> bool {
+                             const std::vector<bool> &dummy_opts,
+                             bool allow_blind_init) -> bool {
             for (uint8_t mode : modes) {
                 for (uint32_t speed : speeds) {
                     uint8_t mode_with_flags = mode;
@@ -276,7 +287,11 @@ public:
 
                     for (bool with_dummy : dummy_opts) {
                         read_reg_with_dummy_ = with_dummy;
-                        if (parse_env_int("NFC_SPI_FLIPPER_PROBE_INIT", 1) != 0) {
+                        uint8_t pre_ic = 0;
+                        const bool pre_ok = read_reg(st25r_reg::IC_IDENTITY, &pre_ic);
+                        const bool pre_match = pre_ok &&
+                            is_supported_ic_type(static_cast<uint8_t>(pre_ic & ST25R3916_IC_TYPE_MASK));
+                        if (probe_init_enabled && (pre_match || allow_blind_init)) {
                             direct_cmd(st25r_cmd::SET_DEFAULT);
                             sleep_ms(2);
                             write_reg(st25r_reg::IO_CONF2, 0x04);
@@ -310,13 +325,21 @@ public:
             return false;
         };
 
-        opened = run_probe(mode_candidates, speed_candidates, read_dummy_candidates);
+        const std::vector<uint8_t> all_modes(std::begin(mode_candidates_all), std::end(mode_candidates_all));
+        const std::vector<uint32_t> all_speeds(std::begin(speed_candidates_all), std::end(speed_candidates_all));
+        const std::vector<bool> all_dummy(std::begin(read_dummy_candidates_all), std::end(read_dummy_candidates_all));
+        opened = run_probe(mode_candidates, speed_candidates, read_dummy_candidates, false);
         if (!opened && strict_probe_profile_) {
             expanded_probe = true;
-            const std::vector<uint8_t> all_modes(std::begin(mode_candidates_all), std::end(mode_candidates_all));
-            const std::vector<uint32_t> all_speeds(std::begin(speed_candidates_all), std::end(speed_candidates_all));
-            const std::vector<bool> all_dummy(std::begin(read_dummy_candidates_all), std::end(read_dummy_candidates_all));
-            opened = run_probe(all_modes, all_speeds, all_dummy);
+            opened = run_probe(all_modes, all_speeds, all_dummy, false);
+        }
+        // Last resort, only on the documented ST25R3916 chip-select (spidev0.2)
+        // or when explicitly requested: re-run the probe with the blind
+        // SET_DEFAULT/IO_CONF2 init, for a chip that only answers after it.
+        if (!opened && probe_init_enabled &&
+            (is_st25r_spidev || parse_env_int("NFC_SPI_BLIND_PROBE_INIT", 0) != 0)) {
+            expanded_probe = true;
+            opened = run_probe(all_modes, all_speeds, all_dummy, true);
         }
 
         // Debug fallback: allow bring-up on non-standard IC_ID if SPI reads are
@@ -336,7 +359,12 @@ probe_done:
             const bool looks_stuck_hi = (best.ic == 0x0F && best.r0 == 0x0F && best.r1 == 0x0F && best.r2 == 0x0F);
             const bool looks_stuck_lo = (best.ic == 0x00 && best.r0 == 0x00 && best.r1 == 0x00 && best.r2 == 0x00);
             const bool looks_uniform = (best.ic == best.r0 && best.r0 == best.r1 && best.r1 == best.r2);
-            const bool looks_echo = detect_spi_echo_path();
+            // The echo test clocks arbitrary bytes into the slave; on a foreign
+            // chip (CC1101) those bytes are register writes/strobes. Only run it
+            // on the ST25R3916 chip-select or when explicitly requested.
+            const bool looks_echo =
+                (is_st25r_spidev || parse_env_int("NFC_SPI_ECHO_TEST", 0) != 0)
+                    ? detect_spi_echo_path() : false;
             const int rst_before = sample_rst_line_level();
             const int bss_before = sample_bss_line_level();
             const int irq_before = sample_irq_line_level();
@@ -490,6 +518,7 @@ private:
     int bss_ready_level_ = 0;
     int bss_xfer_ready_timeout_ms_ = 25;
     std::string pi4io_status_ = "not-checked";
+    int log_quiet_depth_ = 0;
 
     // Listener / passive-target state
     bool listener_active_ = false;
@@ -885,7 +914,11 @@ private:
 
     void configure_st25r_control_lines(bool pulse_reset)
     {
-        if (parse_env_int("NFC_SPI_CTRL_ENABLE", 1) == 0) return;
+        // RST/BSS/IRQ GPIOs belong to the ST25R3916 on spidev0.2. Grabbing them
+        // while opening another spidev (e.g. a CC1101 on the same CAP) can
+        // fight with that chip's own lines, so only do it there by default.
+        const bool ctrl_default = (spidev_path_.find("spidev0.2") != std::string::npos);
+        if (parse_env_int("NFC_SPI_CTRL_ENABLE", ctrl_default ? 1 : 0) == 0) return;
 
         const char *chip_env = std::getenv("NFC_SPI_CTRL_CHIP");
         char chip_path[64] = "/dev/gpiochip0";
@@ -1008,7 +1041,7 @@ private:
         configure_st25r_control_lines(false);
         power_gate_enabled_ = enable_5vout_before_spi_power_gate(false);
         pi4io_status_ = try_init_pi4io_power_gate();
-        if (pi4io_status_ != "ok" && parse_env_int("NFC_SPI_5VOUT_AUTO_FLIP", 1) != 0) {
+        if (pi4io_status_ != "ok" && parse_env_int("NFC_SPI_5VOUT_AUTO_FLIP", 0) != 0) {
             if (enable_5vout_before_spi_power_gate(true)) {
                 sleep_ms(20);
                 const std::string flipped_status = try_init_pi4io_power_gate();
@@ -1025,6 +1058,17 @@ private:
         sleep_ms(10);
         configure_st25r_control_lines(true);
     }
+
+    // RAII guard: while alive, raw SPI frames are not written to NfcHexLog.
+    // Used by register polling loops, which otherwise emit thousands of log
+    // lines per second (each one an fopen/fclose on the SD card).
+    struct QuietLog {
+        explicit QuietLog(NfcSpiDevice &d) : dev(d) { ++dev.log_quiet_depth_; }
+        ~QuietLog() { --dev.log_quiet_depth_; }
+        QuietLog(const QuietLog &) = delete;
+        QuietLog &operator=(const QuietLog &) = delete;
+        NfcSpiDevice &dev;
+    };
 
     bool spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len)
     {
@@ -1066,6 +1110,7 @@ private:
         tr.delay_usecs = 0;
         const bool ok = (::ioctl(fd_, SPI_IOC_MESSAGE(1), &tr) >= 0);
         release_bss();
+        if (log_quiet_depth_ > 0) return ok;
         if (ok) {
             NfcHexLog::get().log_tx("SPI", tx, len);
             NfcHexLog::get().log_rx("SPI", rx, len);
@@ -1247,9 +1292,15 @@ private:
         uint8_t irq = 0;
         uint8_t fifo_b = 0;
         uint8_t irq_t = 0;
+        QuietLog quiet(*this);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(timeout_ms);
+        bool first = true;
         while (std::chrono::steady_clock::now() < deadline) {
+            // Do not spin the SPI bus flat out: a short pause keeps CPU usage
+            // sane while still reacting well inside the ISO14443A timings.
+            if (!first) std::this_thread::sleep_for(std::chrono::microseconds(200));
+            first = false;
             if (!read_reg(st25r_reg::IRQ_MAIN, &irq)) return false;
             if (!read_reg(st25r_reg::IRQ_TIMER_NFC, &irq_t)) return false;
             if (!read_reg(st25r_reg::FIFO_STATUS1, &fifo_b)) return false;
@@ -2557,6 +2608,7 @@ public:
             return static_cast<uint8_t>(pta_status & 0x0F);
         };
 
+        QuietLog quiet(*this);
         static uint32_t s_poll_seq = 0;
         static bool s_spi_dead_logged = false;
         const auto deadline = std::chrono::steady_clock::now() +

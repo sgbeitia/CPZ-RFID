@@ -505,6 +505,28 @@ public:
             if (sa != sb) return sa < sb;
             return a.path < b.path;
         });
+
+        // The ST25R3916 of the M5 NFC CAP sits on spidev0.2. Other chip
+        // selects on the same bus can belong to a different chip (e.g. the
+        // CC1101 sub-GHz radio of a combo CAP); opening them as an NFC reader
+        // sends ST25R3916 frames to that chip. When spidev0.2 exists, offer only
+        // it, unless NFC_SPI_LIST_ALL=1. Other nodes are labelled neutrally.
+        const char *list_all = std::getenv("NFC_SPI_LIST_ALL");
+        const bool show_all = list_all && list_all[0] == '1';
+        bool has_st25r = false;
+        for (const auto &ep : result) {
+            if (ep.path == "/dev/spidev0.2") has_st25r = true;
+        }
+        if (has_st25r && !show_all) {
+            result.erase(std::remove_if(result.begin(), result.end(),
+                             [](const TransportEndpoint &ep) { return ep.path != "/dev/spidev0.2"; }),
+                         result.end());
+        }
+        for (auto &ep : result) {
+            if (ep.path != "/dev/spidev0.2") {
+                ep.label = std::string("SPI ") + ep.path.substr(5) + " (not NFC CAP?)";
+            }
+        }
 #endif
         return result;
     }
