@@ -7,16 +7,21 @@ NFC tags across multiple hardware devices.
 
 ## Install on CardputerZero
 
-Download the latest `rfid_*_arm64.deb` from the
-[Releases](https://github.com/sgbeitia/CPZ-RFID/releases) page, then on the device:
+On the device (needs network access):
 
 ```bash
-wget -O /tmp/rfid.deb https://github.com/sgbeitia/CPZ-RFID/releases/download/v0.1.1/rfid_0.1.1-1_arm64.deb
-sudo dpkg -i /tmp/rfid.deb
+curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The app appears as **RFID** in APPLaunch. To revert, reinstall the official
-package from the AppStore.
+The script downloads `release/rfid_0.1.1-1_arm64.deb`, checks its SHA-256,
+backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
+installs the package. The app appears as **RFID** in APPLaunch.
+
+Manual install: copy `release/rfid_0.1.1-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.1-1_arm64.deb`.
+
+Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
+(or reinstall the official package from the AppStore).
 
 ---
 
