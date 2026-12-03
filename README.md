@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.1-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.1.2-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.1-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.1-1_arm64.deb`.
+Manual install: copy `release/rfid_0.1.2-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.2-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -188,7 +188,15 @@ radio of a combo CAP. To avoid reconfiguring that chip by mistake:
 - When `/dev/spidev0.2` exists, only that node is offered as an NFC endpoint.
 - The probe reads `IC_IDENTITY` first and only writes ST25R3916 registers once
   the chip has been identified (blind init is only tried on `spidev0.2`).
-- RST/BSS/IRQ GPIOs (26/22/23) are only claimed for `spidev0.2`.
+- On `spidev0.2` the official Cap CC1101 power-up is used (as in
+  `CardputerZero/Cap-CC1101-NFC`): `ext_usb_gpio_fun`=0 (HAT P0/P1 → GPIO26/23),
+  **GPIO26 = POWER_EN driven high and never low** (it is the Cap 3.3 V rail; the
+  Cap shares SPI with the LCD, cutting it can freeze the screen),
+  `ext_5v_out`=1, 150 ms settle, identity retries, ST errata frame and
+  IO_CONF1/2 = 0x07/0x3C. `NFC_SPI_LEGACY_POWER=1` restores the old sequence.
+  Writing the LED-class controls needs root (run the app with sudo if needed).
+- Legacy RST/BSS/IRQ GPIO handling (26/22/23) only applies with `NFC_SPI_LEGACY_POWER=1`
+  or on other spidev nodes.
 - The 5VOUT polarity "auto-flip" (which briefly removed CAP power) is off.
 - The CAP connect runs in a background thread, so the UI and ESC-to-exit stay
   responsive.

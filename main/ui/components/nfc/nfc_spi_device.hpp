@@ -172,7 +172,18 @@ public:
         // Assign path before prepare_spi_hat_power_gate so that
         // configure_st25r_control_lines() can detect spidev0.2 via spidev_path_.
         spidev_path_ = spidev_path;
-        prepare_spi_hat_power_gate();
+        // Cap CC1101 (ST25R3916 on spidev0.2): use the official power-up
+        // sequence (HAT P0/P1 -> GPIO, GPIO26 POWER_EN high, EXT5V on). GPIO26
+        // is the Cap's 3.3 V rail, NOT a reset line: the legacy sequence drove
+        // it low, which powers the Cap down and can freeze the LCD that shares
+        // the SPI bus. NFC_SPI_LEGACY_POWER=1 restores the old behaviour.
+        cap_power_profile_ = is_st25r_spidev &&
+                             parse_env_int("NFC_SPI_LEGACY_POWER", 0) == 0;
+        if (cap_power_profile_) {
+            prepare_cap_power();
+        } else {
+            prepare_spi_hat_power_gate();
+        }
         fd_ = ::open(spidev_path.c_str(), O_RDWR);
         if (fd_ < 0) {
             if (error) *error = std::string("open(") + spidev_path + "): " + std::strerror(errno);
@@ -289,13 +300,18 @@ public:
                     for (bool with_dummy : dummy_opts) {
                         read_reg_with_dummy_ = with_dummy;
                         uint8_t pre_ic = 0;
-                        const bool pre_ok = read_reg(st25r_reg::IC_IDENTITY, &pre_ic);
-                        const bool pre_match = pre_ok &&
+                        bool pre_ok = read_reg(st25r_reg::IC_IDENTITY, &pre_ic);
+                        bool pre_match = pre_ok &&
                             is_supported_ic_type(static_cast<uint8_t>(pre_ic & ST25R3916_IC_TYPE_MASK));
+                        // Official Cap driver: up to 5 identity reads, 20 ms apart.
+                        for (int attempt = 1; cap_power_profile_ && !pre_match && attempt < 5; ++attempt) {
+                            sleep_ms(20);
+                            pre_ok = read_reg(st25r_reg::IC_IDENTITY, &pre_ic);
+                            pre_match = pre_ok &&
+                                is_supported_ic_type(static_cast<uint8_t>(pre_ic & ST25R3916_IC_TYPE_MASK));
+                        }
                         if (probe_init_enabled && (pre_match || allow_blind_init)) {
-                            direct_cmd(st25r_cmd::SET_DEFAULT);
-                            sleep_ms(2);
-                            write_reg(st25r_reg::IO_CONF2, 0x04);
+                            set_default_and_io_conf();
                         }
                         ProbeSnapshot snap;
                         const bool ok_ic = read_reg(st25r_reg::IC_IDENTITY, &snap.ic);
@@ -528,6 +544,7 @@ private:
     int bss_xfer_ready_timeout_ms_ = 25;
     std::string pi4io_status_ = "not-checked";
     int log_quiet_depth_ = 0;
+    bool cap_power_profile_ = false;
     std::string gpio_busy_note_;  // e.g. " [GPIO26 (RST) busy: held by 'applaunch-nfc-5v' (APPLaunch?)]"
 
     // Listener / passive-target state
@@ -958,6 +975,9 @@ private:
 
     void configure_st25r_control_lines(bool pulse_reset)
     {
+        // Cap CC1101: there is no ST25R reset line and GPIO26 is POWER_EN.
+        // Never pulse it (this is also called by the listener auto-recover).
+        if (cap_power_profile_) return;
         // RST/BSS/IRQ GPIOs belong to the ST25R3916 on spidev0.2. Grabbing them
         // while opening another spidev (e.g. a CC1101 on the same CAP) can
         // fight with that chip's own lines, so only do it there by default.
@@ -1083,6 +1103,98 @@ private:
             (void)gpio_set_output_line_value(rst_line_fd_, rst_active_level ? 0 : 1);
             sleep_ms(20);
         }
+    }
+
+    // SET_DEFAULT followed by the IO configuration. On the Cap CC1101 this
+    // mirrors the official driver: ST errata test-access frame right after
+    // SET_DEFAULT, IO_CONF1=0x07 and IO_CONF2=0x3C (both MISO pull-downs,
+    // needed for stable direction switching on the level-translated bus).
+    void set_default_and_io_conf()
+    {
+        direct_cmd(st25r_cmd::SET_DEFAULT);
+        if (cap_power_profile_) {
+            uint8_t tx[3] = {0xFC, 0x04, 0x10};   // TEST_ACCESS errata frame
+            uint8_t rx[3] = {0, 0, 0};
+            (void)spi_transfer(tx, rx, sizeof(tx));
+            sleep_ms(2);
+            write_reg(st25r_reg::IO_CONF1, 0x07);
+            write_reg(st25r_reg::IO_CONF2, 0x3C);
+        } else {
+            sleep_ms(2);
+            write_reg(st25r_reg::IO_CONF2, 0x04);
+        }
+    }
+
+    static int read_led_brightness(const char *name)
+    {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", name);
+        const int fd = ::open(path, O_RDONLY);
+        if (fd < 0) return -1;
+        char buf[16] = {0};
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) return -1;
+        return std::atoi(buf);
+    }
+
+    static bool write_led_brightness(const char *name, int value)
+    {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/class/leds/%s/brightness", name);
+        return write_text_file(path, value ? "1" : "0") == 0;
+    }
+
+    // Official Cap CC1101 power-up (CardputerZero/Cap-CC1101-NFC):
+    //  1. ext_usb_gpio_fun = 0  -> HAT P0/P1 routed to GPIO26/GPIO23 (not USB)
+    //  2. GPIO26 POWER_EN high  -> Cap 3.3 V rail (shared with LCD SPI bus);
+    //     it is never driven low, and releasing the line keeps the level
+    //  3. ext_5v_out = 1        -> Cap analog 5 V
+    //  4. settle before the first SPI access
+    void prepare_cap_power()
+    {
+        const char *chip = "/dev/gpiochip0";
+        const int power_gpio = parse_env_int("NFC_SPI_CAP_POWER_GPIO", 26);
+        const int irq_gpio = parse_env_int("NFC_SPI_IRQ_OFFSET", 23);
+
+        const int usb_fun_before = read_led_brightness("ext_usb_gpio_fun");
+        if (usb_fun_before > 0) (void)write_led_brightness("ext_usb_gpio_fun", 0);
+        const int usb_fun = read_led_brightness("ext_usb_gpio_fun");
+
+        // pinctrl works even if another process holds the line request.
+        char cmd[64];
+        std::snprintf(cmd, sizeof(cmd), "pinctrl set %d op dh >/dev/null 2>&1", power_gpio);
+        (void)std::system(cmd);
+        if (power_line_fd_ < 0) {
+            if (!gpio_open_output_line(chip, power_gpio, 1, &power_line_fd_)) {
+                note_busy_line("POWER_EN", chip, power_gpio);
+            }
+        } else {
+            (void)gpio_set_output_line_value(power_line_fd_, 1);
+        }
+        power_enable_level_ = 1;
+
+        const int ext5v_before = read_led_brightness("ext_5v_out");
+        if (ext5v_before == 0) (void)write_led_brightness("ext_5v_out", 1);
+        const int ext5v = read_led_brightness("ext_5v_out");
+
+        if (irq_line_fd_ < 0 && !gpio_open_input_line(chip, irq_gpio, &irq_line_fd_)) {
+            note_busy_line("IRQ", chip, irq_gpio);
+        }
+
+        power_gate_enabled_ = (ext5v > 0);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "cap:gpio%d=1%s", power_gpio,
+                      power_line_fd_ >= 0 ? "" : "(pinctrl)");
+        power_line_target_ = buf;
+        std::snprintf(buf, sizeof(buf), "usb_fun=%d->%d,ext5v=%d->%d",
+                      usb_fun_before, usb_fun, ext5v_before, ext5v);
+        pi4io_status_ = buf;   // reported in the "not found" diagnostics
+        NfcHexLog::get().log_event("SPI", (std::string("Cap power: ") + power_line_target_ +
+                                           " " + pi4io_status_).c_str());
+
+        // Official driver waits 100 ms after power enable + 50 ms before probe.
+        sleep_ms(150);
     }
 
     void prepare_spi_hat_power_gate()
@@ -1374,13 +1486,10 @@ private:
 
     void init_chip()
     {
-        // Software reset
-        direct_cmd(st25r_cmd::SET_DEFAULT);
-        sleep_ms(2);
-
-        // Keep IO configuration aligned with probe path. After SET_DEFAULT,
-        // IO_CONF2 must be restored or MISO may float and read back as 0xFF.
-        write_reg(st25r_reg::IO_CONF2, 0x04);
+        // Software reset + IO configuration (aligned with the probe path).
+        // After SET_DEFAULT, IO_CONF2 must be restored or MISO may float and
+        // read back as 0xFF.
+        set_default_and_io_conf();
 
         // Calibrate regulators before enabling RF blocks.
         direct_cmd(st25r_cmd::ADJUST_REGULATORS);
@@ -2038,9 +2147,7 @@ public:
         direct_cmd(st25r_cmd::STOP);
         usleep(5000);
         // Full software reset to recover from SubCarrierStream mode
-        direct_cmd(st25r_cmd::SET_DEFAULT);
-        usleep(2000);
-        write_reg(st25r_reg::IO_CONF2, 0x04);
+        set_default_and_io_conf();
         direct_cmd(st25r_cmd::ADJUST_REGULATORS);
         write_reg(st25r_reg::OP_CONTROL, 0x80);
     }
