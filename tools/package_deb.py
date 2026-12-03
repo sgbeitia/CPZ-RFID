@@ -244,10 +244,11 @@ if id -u pi >/dev/null 2>&1; then
     chown -R pi:pi "$RFID_DIR"
 fi
 
-# ── Restart APPLaunch if running ─────────────────────────────────────────
-if [ -f "/lib/systemd/system/APPLaunch.service" ]; then
-  systemctl restart APPLaunch.service || true
-fi
+# NOTE: do NOT restart APPLaunch here. The official package deliberately avoids
+# it. APPLaunch prepares the NFC SPI chip-select (/dev/spidev0.2) when it starts
+# at boot; restarting the launcher from the installer tears that down and the
+# node disappears until the next full reboot ("ST25R3916 not found"). Replacing
+# the package files is enough — the next launch picks up the new binary.
 exit 0
 """
 

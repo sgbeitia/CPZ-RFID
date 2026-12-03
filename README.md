@@ -7,30 +7,29 @@ NFC tags across multiple hardware devices.
 
 ## Install on CardputerZero
 
-> **Install the official RFID app from the M5 AppStore first.** The official
-> `rfid` package ships a system component that creates `/dev/spidev0.2` (the
-> ST25R3916 NFC chip-select) at boot. This installer **keeps that package in
-> place** and only swaps in the updated binary. **Do not `dpkg -i` this build:**
-> it has the same package name, so reinstalling it would make dpkg drop the
-> official package's files and `/dev/spidev0.2` would disappear — the NFC CAP
-> could then no longer be opened ("ST25R3916 not found").
-
 On the device (needs network access):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.4-1_arm64.deb`, checks its SHA-256,
-**extracts it without registering it in dpkg**, backs up the currently
-installed binary to `M5CardputerZero-RFID.orig`, and overlays only our files
-(binary + `mfkey` tools + default configs) on top of the official install. The
-official package — and its `spidev0.2` setup — stays untouched. The app appears
-as **RFID** in APPLaunch.
+The script downloads `release/rfid_0.1.5-1_arm64.deb`, checks its SHA-256,
+backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
+installs the package. The app appears as **RFID** in APPLaunch.
+
+Manual install: copy `release/rfid_0.1.5-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.5-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
-then `sudo systemctl restart APPLaunch.service` (or reinstall the official
-package from the AppStore).
+(or reinstall the official package from the AppStore).
+
+> **NFC chip-select note.** `/dev/spidev0.2` (the ST25R3916 NFC chip-select) is
+> prepared by **APPLaunch** when it starts at boot — not by this package, which
+> installs only the app files. For that reason the installer **must not restart
+> APPLaunch**: doing so tears down `spidev0.2` until the next full reboot and the
+> CAP then fails with "ST25R3916 not found". The `postinst` was fixed to leave
+> the launcher alone (the official package does the same). If `spidev0.2` is ever
+> missing, a reboot restores it.
 
 ---
 
