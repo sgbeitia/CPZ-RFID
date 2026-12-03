@@ -13,23 +13,27 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.5-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.1.6-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.5-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.5-1_arm64.deb`.
+Manual install: copy `release/rfid_0.1.6-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.6-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
 
-> **NFC chip-select note.** `/dev/spidev0.2` (the ST25R3916 NFC chip-select) is
-> prepared by **APPLaunch** when it starts at boot — not by this package, which
-> installs only the app files. For that reason the installer **must not restart
-> APPLaunch**: doing so tears down `spidev0.2` until the next full reboot and the
-> CAP then fails with "ST25R3916 not found". The `postinst` was fixed to leave
-> the launcher alone (the official package does the same). If `spidev0.2` is ever
-> missing, a reboot restores it.
+> **NFC chip-select note.** The base device-tree only exposes SPI0 CS0 (LCD) and
+> CS1 (CC1101). The NFC CAP (ST25R3916) is on CS2 (GPIO22), which is added by a
+> dedicated, **non-persistent** overlay shipped with the system:
+> `/boot/firmware/overlays/spi0-spidev2-gpio22-overlay.dtbo`. It must be loaded
+> at runtime after every cold boot for `/dev/spidev0.2` to exist. Since 0.1.6 the
+> app loads it automatically when it enumerates SPI devices (same mechanism the
+> stock app uses), so the CAP works after a plain reboot with no manual step. If
+> you ever need to do it by hand:
+> `sudo dtoverlay -d /boot/firmware/overlays spi0-spidev2-gpio22-overlay`.
+> Set `NFC_SPI_NO_AUTO_OVERLAY=1` to disable the auto-load. The installer also
+> **must not restart APPLaunch** (the `postinst` was fixed accordingly).
 
 ---
 

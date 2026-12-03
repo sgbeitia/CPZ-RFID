@@ -474,11 +474,52 @@ public:
         return endpoints;
     }
 
+    // The CardputerZero NFC CAP (ST25R3916) sits on SPI0 CS2 (GPIO22), but the
+    // base device-tree only exposes CS0 (LCD) and CS1 (CC1101). The system ships
+    // a dedicated overlay that adds just CS2 as a spidev node. The stock app
+    // loads it at runtime; we do the same so /dev/spidev0.2 exists after a plain
+    // reboot without any manual step. Needs root (APPLaunch runs apps as root);
+    // set NFC_SPI_NO_AUTO_OVERLAY=1 to skip. The overlay is non-persistent, so
+    // it is reloaded on each cold start. Safe no-op if the node already exists
+    // or the overlay file is not installed.
+    static void ensure_spidev2_overlay()
+    {
+#if defined(__linux__)
+        static bool attempted = false;
+        if (attempted) return;
+        attempted = true;
+        if (::access("/dev/spidev0.2", F_OK) == 0) return;      // already present
+        if (std::getenv("NFC_SPI_NO_AUTO_OVERLAY")) return;
+
+        const char *dirs[] = {"/boot/firmware/overlays", "/boot/overlays"};
+        const char *ovl_dir = nullptr;
+        for (const char *dd : dirs) {
+            const std::string dtbo = std::string(dd) + "/spi0-spidev2-gpio22-overlay.dtbo";
+            if (::access(dtbo.c_str(), F_OK) == 0) { ovl_dir = dd; break; }
+        }
+        if (!ovl_dir) return;   // overlay not installed on this system
+
+        char cmd[256];
+        const char *prefix = (geteuid() == 0) ? "" : "sudo -n ";
+        std::snprintf(cmd, sizeof(cmd),
+            "%stimeout --signal=KILL 5s dtoverlay -d %s spi0-spidev2-gpio22-overlay >/dev/null 2>&1",
+            prefix, ovl_dir);
+        (void)std::system(cmd);
+
+        // Loading the overlay + binding spidev can take a moment.
+        for (int i = 0; i < 20; ++i) {
+            if (::access("/dev/spidev0.2", F_OK) == 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+#endif
+    }
+
     // Enumerate /dev/spidev* devices as SpiBus endpoints.
     static std::vector<TransportEndpoint> enumerate_spi_devices()
     {
         std::vector<TransportEndpoint> result;
 #if defined(__linux__)
+        ensure_spidev2_overlay();   // create /dev/spidev0.2 if the CAP overlay is not loaded yet
         DIR *d = opendir("/dev");
         if (!d) return result;
         struct dirent *entry = nullptr;

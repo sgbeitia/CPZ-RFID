@@ -10,7 +10,7 @@
 # picked up the next time the app is launched.
 set -euo pipefail
 
-VERSION="0.1.5-1"
+VERSION="0.1.6-1"
 BASE="https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release"
 DEB="rfid_${VERSION}_arm64.deb"
 APP_BIN="/usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID"
