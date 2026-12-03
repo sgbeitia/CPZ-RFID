@@ -5,6 +5,21 @@ NFC tags across multiple hardware devices.
 
 ---
 
+## Install on CardputerZero
+
+Download the latest `rfid_*_arm64.deb` from the
+[Releases](https://github.com/sgbeitia/CPZ-RFID/releases) page, then on the device:
+
+```bash
+wget -O /tmp/rfid.deb https://github.com/sgbeitia/CPZ-RFID/releases/download/v0.1.1/rfid_0.1.1-1_arm64.deb
+sudo dpkg -i /tmp/rfid.deb
+```
+
+The app appears as **RFID** in APPLaunch. To revert, reinstall the official
+package from the AppStore.
+
+---
+
 ## Device Feature Matrix
 
 | Device | Interface | Scan | Read / Dump | Write (UID) | Emulate | Sniff | UHF | NDEF | Key Mgmt |

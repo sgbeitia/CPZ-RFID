@@ -20,7 +20,7 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${1:-/tmp/cpz-build}"
 LVGL_COMMIT="85aa60d18b3d5e5588d7b247abf90198f07c8a63"   # SDK lvgl_9_5
-VERSION="${VERSION:-0.1.1}"
+VERSION="${VERSION:-}"   # empty: use app-builder.json
 REVISION="${REVISION:-local1}"
 
 mkdir -p "$WORK"
@@ -63,5 +63,9 @@ for tool in mfkey32v2 mfkey64; do
 done
 
 rm -f build/*.deb
-python3 tools/package_deb.py --version "$VERSION" --revision "$REVISION"
+if [ -n "$VERSION" ]; then
+  python3 tools/package_deb.py --version "$VERSION" --revision "$REVISION"
+else
+  python3 tools/package_deb.py --revision "$REVISION"
+fi
 ls -la build/*.deb
