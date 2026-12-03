@@ -6729,6 +6729,24 @@ private:
                 } else if (p == ProtocolKind::Iso15693) {
                     push_log("> Dumping SPI ST25R (ISO15693)...");
                     dumped = spi_dev->scan_and_dump_iso15693(&card_info, &blocks, &dump_err);
+                } else if (is_mfc) {
+                    // The M5 NFC CAP reader (ST25R3916 over SPI) can only dump a
+                    // MIFARE Classic through the Gen1A magic backdoor. A normal
+                    // (non-magic) MFC needs crypto1 key authentication, which is
+                    // not implemented on this reader yet (it is on the I2C NFC
+                    // Unit / Grove and on PN532). Try the magic path, and if the
+                    // card is not magic say so plainly instead of the misleading
+                    // "Not a Gen1A magic card".
+                    push_log("> Dumping SPI ST25R (MIFARE Classic)...");
+                    push_log("> Trying Gen1A magic backdoor...");
+                    dumped = spi_dev->scan_and_dump_gen1a(&card_info, &blocks, &dump_err);
+                    if (!dumped) {
+                        dump_err =
+                            "Standard MIFARE Classic (not a magic card). Key-based "
+                            "dump is not supported on the M5 NFC CAP yet; this reader "
+                            "can only dump magic Gen1A cards. Use the NFC Unit (I2C) "
+                            "or a PN532 for key-authenticated dumps.";
+                    }
                 } else {
                     push_log("> Dumping SPI ST25R (Gen1A)...");
                     dumped = spi_dev->scan_and_dump_gen1a(&card_info, &blocks, &dump_err);

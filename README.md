@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.2-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.1.3-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.2-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.2-1_arm64.deb`.
+Manual install: copy `release/rfid_0.1.3-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.3-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -34,8 +34,14 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 | **PN532 Module** | UART | ✅ | ✅ MFC/NTAG/15693 | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | **M5 NFC Unit** | I²C (0x50) | ✅ | ✅ MFC/NTAG/15693 | ✅ Gen1A/3 | ✅ ISO14443A/B/15693/MFC | ❌ | ❌ | ❌ | ✅ |
 | **Grove NFC** | I²C (0x48) | ✅ | ✅ MFC/NTAG/15693/FeliCa | ❌ | ✅ NTAG/MFC1K/15693 | ❌ | ❌ | ❌ | ✅ |
-| **M5 NFC CAP** | SPI (spidev) | ✅ | ✅ MFC/NTAG | ✅ Gen1A | ✅ ISO14443A | ❌ | ❌ | ❌ | ✅ |
+| **M5 NFC CAP** | SPI (spidev) | ✅ | ✅ NTAG/MFU, MFC (Gen1A magic only) | ✅ Gen1A | ✅ ISO14443A | ❌ | ❌ | ❌ | ✅ |
 | **UHF Reader** | USB (1A86:FE1C) | ✅ | ✅ Continuous scan | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
+
+> **M5 NFC CAP + MIFARE Classic:** the CAP reader (ST25R3916 over SPI) currently
+> dumps a MIFARE Classic only if it is a magic **Gen1A** card. Key-authenticated
+> (crypto1) dumps of standard MFC cards are implemented for the **NFC Unit (I²C)**
+> and **PN532**, not for the CAP yet. NTAG/MIFARE Ultralight and ISO15693 dump
+> normally on the CAP.
 
 ## Supported Protocols & Operations
 
@@ -87,7 +93,7 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 
 | Method | Description | Supported On |
 |--------|-------------|--------------|
-| **Default Keys** | Try known default keys from key dictionary to authenticate sectors | PN532, PN532Killer, NFC Unit, Grove NFC, NFC CAP |
+| **Default Keys** | Try known default keys from key dictionary to authenticate sectors | PN532, PN532Killer, NFC Unit, Grove NFC |
 | **Basic Auth Read** | Least-privilege: try keys only from selected dumps | PN532, PN532Killer |
 | **Darkside** | MFC authentication attack (for unknown keys) | PN532Killer |
 | **Hardnested** | Brute-force nested authentication attack | PN532Killer |

@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 set -euo pipefail
 
-VERSION="0.1.2-1"
+VERSION="0.1.3-1"
 BASE="https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release"
 DEB="rfid_${VERSION}_arm64.deb"
 APP_BIN="/usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID"
