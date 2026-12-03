@@ -984,7 +984,7 @@ private:
                     }
                 }
             }
-        } else {
+        } else if (bss_manual_select_) {
             if (bss_line_fd_ < 0) {
                 if (!gpio_open_output_line(chip_path, bss_offset, bss_inactive_level_, &bss_line_fd_)) {
                     bss_line_unavailable_ = true;
@@ -993,6 +993,11 @@ private:
                 (void)gpio_set_output_line_value(bss_line_fd_, bss_inactive_level_);
                 bss_line_unavailable_ = false;
             }
+            bss_sysfs_gpio_ = -1;
+        } else {
+            // Kernel-managed chip select (spidev0.2 -> "spi0 CS2" on its own
+            // gpiochip): the BSS GPIO is not needed. Do not touch it; on the
+            // CardputerZero GPIO22 is the display backlight ("backing").
             bss_sysfs_gpio_ = -1;
         }
 
