@@ -177,6 +177,10 @@ Environment overrides (all optional):
 | `NFC_SPI_5VOUT_AUTO_FLIP=1` | off | Legacy 5VOUT polarity auto-flip when no PI4IO is found |
 | `NFC_SPI_ECHO_TEST=1` | only `spidev0.2` | Run the MOSI/MISO echo diagnostic on failure |
 
+If the APPLaunch launcher's own NFC code holds the ST25R3916 control lines
+(GPIO23 IRQ / GPIO26 RST, consumer `applaunch-nfc-*` in `gpioinfo`), the app
+cannot pulse the reset line; the connect error and log now name the owner.
+
 Raw SPI register polling (FIFO waits, listener loop) is no longer written to
 the hex log; log files are kept open and capped at 16 MB per day and mode.
 

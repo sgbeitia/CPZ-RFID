@@ -168,6 +168,7 @@ public:
         rst_sysfs_gpio_ = -1;
         bss_sysfs_gpio_ = -1;
         irq_sysfs_gpio_ = -1;
+        gpio_busy_note_.clear();
         // Assign path before prepare_spi_hat_power_gate so that
         // configure_st25r_control_lines() can detect spidev0.2 via spidev_path_.
         spidev_path_ = spidev_path;
@@ -375,10 +376,10 @@ probe_done:
             const int bss_after = sample_bss_line_level();
             const int irq_after = sample_irq_line_level();
             if (error) {
-                char buf[900];
+                char buf[1400];
                 std::snprintf(buf, sizeof(buf),
                     "ST25R3916 not found (IC=0x%02X IO0=0x%02X IO1=0x%02X OP=0x%02X mode=%u speed=%u dummy=%u strict=%u expanded=%u lora=%u bss_wait=%u bss_to=%d power5v=%u level=%d pwr_line=%s pi4io=%s) "
-                    "GPIO[rst,bss,irq]=[%d,%d,%d]->[%d,%d,%d] firstSPI[%02X %02X %02X]->[%02X %02X %02X] first_ok=%u probe7f00=[%02X %02X] probe_ok=%u%s%s%s%s%s",
+                    "GPIO[rst,bss,irq]=[%d,%d,%d]->[%d,%d,%d] firstSPI[%02X %02X %02X]->[%02X %02X %02X] first_ok=%u probe7f00=[%02X %02X] probe_ok=%u%s%s%s%s%s%s",
                     best.ic, best.r0, best.r1, best.r2,
                     static_cast<unsigned>(spi_mode_),
                     static_cast<unsigned>(spi_speed_hz_),
@@ -412,6 +413,7 @@ probe_done:
                     rst_line_unavailable_
                         ? " [RST GPIO unavailable; verify GPIO26 ownership/permissions]"
                         : "",
+                    gpio_busy_note_.c_str(),
                     !best.ok
                         ? " [SPI transfer failed during probe]"
                         : "");
@@ -419,6 +421,13 @@ probe_done:
             }
             ::close(fd_); fd_ = -1;
             return false;
+        }
+
+        if (!gpio_busy_note_.empty()) {
+            // Connected, but another process owns the ST25R control lines:
+            // no reset pulse is possible and both may drive the chip.
+            NfcHexLog::get().log_event("SPI", gpio_busy_note_.c_str());
+            std::fprintf(stderr, "[NFC][ST25R3916] WARNING:%s\n", gpio_busy_note_.c_str());
         }
 
         // Initialize chip
@@ -519,6 +528,7 @@ private:
     int bss_xfer_ready_timeout_ms_ = 25;
     std::string pi4io_status_ = "not-checked";
     int log_quiet_depth_ = 0;
+    std::string gpio_busy_note_;  // e.g. " [GPIO26 (RST) busy: held by 'applaunch-nfc-5v' (APPLaunch?)]"
 
     // Listener / passive-target state
     bool listener_active_ = false;
@@ -702,6 +712,40 @@ private:
             ::close(chip_fd);
         }
         return false;
+    }
+
+    // Who holds a GPIO line? Returns the consumer label ("" if free/unknown).
+    static std::string gpio_line_consumer(const char *chip_path, int offset)
+    {
+        if (!chip_path || offset < 0) return {};
+        const int chip_fd = ::open(chip_path, O_RDONLY);
+        if (chip_fd < 0) return {};
+        struct gpioline_info info;
+        std::memset(&info, 0, sizeof(info));
+        info.line_offset = static_cast<uint32_t>(offset);
+        std::string out;
+        if (::ioctl(chip_fd, GPIO_GET_LINEINFO_IOCTL, &info) == 0 &&
+            (info.flags & GPIOLINE_FLAG_KERNEL)) {
+            out = info.consumer[0] ? info.consumer : "kernel";
+        }
+        ::close(chip_fd);
+        return out;
+    }
+
+    // Record that a control line could not be requested and by whom it is held.
+    // The upstream APPLaunch NFC page requests the same lines with the
+    // "applaunch-nfc-*" labels and keeps them while the launcher runs.
+    void note_busy_line(const char *role, const char *chip_path, int offset)
+    {
+        const std::string owner = gpio_line_consumer(chip_path, offset);
+        if (owner.empty()) return;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), " [GPIO%d (%s) busy: held by '%s'%s]",
+                      offset, role, owner.c_str(),
+                      owner.rfind("applaunch-nfc", 0) == 0
+                          ? " - APPLaunch NFC code keeps it; close/restart APPLaunch's NFC page"
+                          : "");
+        gpio_busy_note_ += buf;
     }
 
     static bool gpio_open_input_line(const char *chip_path, int offset, int *line_fd)
@@ -945,6 +989,7 @@ private:
 
         if (irq_input && irq_line_fd_ < 0) {
             if (!gpio_open_input_line(chip_path, irq_offset, &irq_line_fd_)) {
+                note_busy_line("IRQ", chip_path, irq_offset);
                 const int irq_gpio = parse_env_int("NFC_SPI_IRQ_GPIO", irq_offset);
                 if (irq_gpio >= 0 && gpio_prepare_input_sysfs(irq_gpio)) {
                     irq_sysfs_gpio_ = irq_gpio;
@@ -1009,6 +1054,7 @@ private:
         if (rst_line_fd_ < 0) {
             if (!gpio_open_output_line(chip_path, rst_offset, rst_active_level, &rst_line_fd_)) {
                 rst_line_unavailable_ = true;
+                note_busy_line("RST", chip_path, rst_offset);
                 const int rst_gpio = parse_env_int("NFC_SPI_RST_GPIO", -1);
                 const int bss_gpio = parse_env_int("NFC_SPI_BSS_GPIO", -1);
                 if (bss_gpio >= 0) {
