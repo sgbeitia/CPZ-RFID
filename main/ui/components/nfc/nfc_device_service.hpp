@@ -6706,16 +6706,30 @@ private:
                 // Determine card type from scan result to pick dump method
                 const auto p = base_record.tag.protocol;
                 const auto &id = base_record.tag.identity_fields;
-                // Recognise MIFARE Classic by protocol, type string or SAK
-                // (1K/4K/Mini), not only ProtocolKind::MifareClassic — the SPI
-                // scan sometimes reports a bare Iso14443A protocol for MFC, which
-                // would otherwise skip the crypto1 path and fall back to Gen1A.
-                const bool is_mfc = is_mfc_family(base_record.tag);
                 // SPI returns ATQA in wire order (LSB first: "4400" for NTAG)
                 auto norm_atqa = [](const std::string &s) -> std::string {
                     if (s.size() == 4) return s.substr(2, 2) + s.substr(0, 2);
                     return s;
                 };
+                // Recognise MIFARE Classic by protocol, type string or SAK
+                // (1K/4K/Mini), not only ProtocolKind::MifareClassic — the SPI
+                // scan sometimes reports a bare Iso14443A protocol for MFC, which
+                // would otherwise skip the crypto1 path and fall back to Gen1A.
+                // The ST25R3916 reader also sometimes reports SAK=00 for a 4K
+                // (anticollision/SELECT not fully captured), so additionally
+                // classify by ATQA: 0x0002 (wire "0200") = 4K, 0x0004 ("0400")
+                // = 1K. This keeps the crypto1 path reliable when the SAK is bad.
+                const std::string atqa_raw = id.count("ATQA") ? id.at("ATQA") : std::string();
+                const std::string atqa_norm = norm_atqa(atqa_raw);
+                const bool atqa_4k = (atqa_raw == "0002" || atqa_norm == "0002");
+                const bool atqa_1k = (atqa_raw == "0004" || atqa_norm == "0004");
+                const bool is_mfc = is_mfc_family(base_record.tag) || atqa_4k || atqa_1k;
+                // Hint passed to the crypto1 dump so the sector count is right
+                // even when the SAK reads 00: force 4K/1K layout from the ATQA.
+                std::string mfc_hint = base_record.tag.tag_type;
+                if (atqa_4k) mfc_hint = "MIFARE Classic 4K";
+                else if (atqa_1k && mfc_hint.find("4K") == std::string::npos)
+                    mfc_hint = "MIFARE Classic 1K";
                 const bool is_ntag = (p == ProtocolKind::Iso14443A &&
                     id.count("SAK") && id.at("SAK") == "00" &&
                     id.count("ATQA") &&
@@ -6745,6 +6759,7 @@ private:
                     push_log("> Trying crypto1 key authentication (default/known keys)...");
                     std::string key_err;
                     dumped = spi_dev->scan_and_dump_mfc(&mifare_keys_hex_list_,
+                                                        mfc_hint,
                                                         &card_info, &blocks, &key_err);
                     if (dumped) {
                         mfc_keyauth = true;

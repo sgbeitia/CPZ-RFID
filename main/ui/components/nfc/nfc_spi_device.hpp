@@ -4029,6 +4029,7 @@ public:
     // be authenticated/read are returned as 16 zero bytes so the block index
     // layout stays stable for the UI. Returns true if at least one block read.
     bool scan_and_dump_mfc(const std::vector<std::string> *key_hex_list,
+                           const std::string &tag_hint,
                            I2cCardInfo *out_info,
                            std::vector<std::vector<uint8_t>> *out_blocks,
                            std::string *error)
@@ -4060,7 +4061,7 @@ public:
             return s;
         };
 
-        const int sector_count = mfc_sector_count_from_sak_tag(sak, std::string());
+        const int sector_count = mfc_sector_count_from_sak_tag(sak, tag_hint);
         const int block_count = (sector_count == 40) ? 256 : (sector_count == 5 ? 20 : 64);
         const char *proto = (sector_count == 40) ? "MFC4K" : (sector_count == 5 ? "MFCMini" : "MFC1K");
 
