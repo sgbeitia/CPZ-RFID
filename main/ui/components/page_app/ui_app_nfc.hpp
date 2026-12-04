@@ -674,6 +674,22 @@ private:
             }
         }
 
+        // Ctrl+S inside the HexLog overlay: dump the in-memory log to a text
+        // file so the TX/RX + auth trace can be pulled off the device.
+        if (modal_ == Modal::HexLog && (mods & KBD_MOD_CTRL) && raw_key == KEY_S) {
+            const std::string path =
+                nfc_app::NfcHexLog::get().save_snapshot(hal_path_nfc_log_dir());
+            if (!path.empty()) {
+                show_toast("Log saved");
+                ui_message_ = "Log -> " + path;
+            } else {
+                show_toast("Save failed");
+                ui_message_ = "Log save failed (log dir not writable?)";
+            }
+            render_all();
+            return;
+        }
+
         // Global Ctrl+S: save EMU dump from any state when on Emulator tab.
         // Skip when URI input modal is active so symbol-key combos are not hijacked.
         if (modal_ == Modal::None && (mods & KBD_MOD_CTRL) && raw_key == KEY_S &&
@@ -720,7 +736,12 @@ private:
                     modal_idx_ = 0;
                 }
             } else {
-                ui_message_ = save_error.empty() ? "Save failed" : save_error;
+                // Surface the real reason (e.g. "Dump card first" / "No dump
+                // data to save") as a toast, so Ctrl+S never looks like it
+                // silently did nothing when the dump itself produced no data.
+                const std::string reason = save_error.empty() ? "Nothing to save" : save_error;
+                show_toast(reason.c_str());
+                ui_message_ = reason;
             }
             render_all();
             return;
@@ -4235,8 +4256,12 @@ private:
 
     // ── HexLog modal ─────────────────────────────────────────────────────────
 
-    void handle_hex_log_key(uint32_t key)
+    void handle_hex_log_key(uint32_t raw_key)
     {
+        // Modal handlers are dispatched with the RAW keycode. Normalize here so
+        // the Cardputer's F/X/Z/C map to UP/DOWN/LEFT/RIGHT (the keyboard has no
+        // dedicated arrows), otherwise a single tap would never scroll the log.
+        const uint32_t key = normalize_main_key(raw_key);
         const int total   = nfc_app::NfcHexLog::get().total_lines();
         const int max_off = std::max(0, total - LOG_VISIBLE_HEX_LINES);
         if (key == KEY_ESC) {
@@ -4245,6 +4270,10 @@ private:
             hex_log_scroll_ = std::max(0, hex_log_scroll_ - 1);
         } else if (key == KEY_DOWN) {
             hex_log_scroll_ = std::min(max_off, hex_log_scroll_ + 1);
+        } else if (key == KEY_LEFT) {
+            hex_log_scroll_ = 0;                 // jump to top (oldest)
+        } else if (key == KEY_RIGHT) {
+            hex_log_scroll_ = max_off;           // jump to bottom (newest)
         } else if (key == KEY_DELETE || key == 127 /* LV_KEY_DEL */) {
             // Clear in-memory log lines
             nfc_app::NfcHexLog::get().clear();
@@ -4309,7 +4338,7 @@ private:
         lv_obj_set_style_bg_opa(footer, 255, LV_PART_MAIN);
         lv_obj_set_style_border_width(footer, 0, LV_PART_MAIN);
         lv_obj_set_style_pad_all(footer, 0, LV_PART_MAIN);
-        create_text(footer, 4, 2, "U/D:scroll  Del:clear  ESC:close", 0x888888, 10);
+        create_text(footer, 4, 2, "F:up X:down  Z:top C:bot  Ctrl+S:save  Del:clear  ESC:close", 0x888888, 10);
     }
 
     // ── AppInfo modal ─────────────────────────────────────────────────────────
