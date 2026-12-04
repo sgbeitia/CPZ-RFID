@@ -4212,6 +4212,584 @@ public:
             {{0xFB, 0xFB, 0xFB, 0xFB, 0xFB, 0xFB}},
         };
     }
+
+    // ───────────────────────────────────────────────────────────────────────
+    //  NFC-A listener / card-emulation sniffer (MFKey32v2 nonce collection)
+    //
+    //  Ported from the I2C NFC Unit driver (same ST25R3916/B silicon). Puts the
+    //  transceiver into passive NFC-A target mode so a MIFARE Classic reader
+    //  authenticates against the emulated card; the reader's AUTH command
+    //  (0x60/0x61 + block) is answered with a weak PRNG nonce and the reader's
+    //  {nr, ar} response is captured for offline mfkey32v2 cracking.
+    //
+    //  Only the NFC-A path is ported (MFKey is NFC-A only). Bus primitives are
+    //  mapped to the SPI driver: mfc_direct_cmd()=OP_DIRECT, modify_reg_bits()=
+    //  change-bits, write_spaceb()=Space-B, spi_transfer([0xA0,...])=PT memory.
+    // ───────────────────────────────────────────────────────────────────────
+public:
+    // Start NFC-A listener mode with the given emulated UID (4 bytes), ATQA and
+    // SAK. Returns true once the passive target is armed.
+    bool sniff_start_listener_a(const std::vector<uint8_t> &uid,
+                                uint16_t atqa,
+                                uint8_t sak,
+                                bool keep_auto_collision = false)
+    {
+#if defined(__linux__)
+        if (!is_open()) return false;
+        if (!(uid.size() == 4 || uid.size() == 7)) return false;
+
+        sniff_stop_listener();
+
+        mfc_direct_cmd(0xD6);  // ADJUST_REGULATORS
+        delay_ms(5);
+
+        if (!write_reg(0x08, 0x5C)) return false;
+        if (!write_reg(0x2A, 0x13)) return false;
+        if (!write_reg(0x2B, 0x02)) return false;
+        if (!modify_reg_bits(0x02, 0x03, 0x00)) return false;
+        if (!write_reg(0x29, 0x5F)) return false;       // passive target modulation
+        (void)write_spaceb(0x05, 0x40);                 // EMD suppression on first bits
+
+        if (!modify_reg_bits(0x12, 0x00, 0xE0)) return false;
+        if (!modify_reg_bits(0x12, 0x08, 0x00)) return false;
+        if (!write_reg(0x0F, 0x04)) return false;       // ~100us mask-receive timer
+
+        if (!modify_reg_bits(0x05, 0x00, 0xE0)) return false; // 14443-A parity on, NFC-F off
+
+        write_reg(0x26, 0x00);
+        write_reg(0x27, 0xFF);
+        write_spaceb(0x30, 0x00);
+        write_spaceb(0x31, 0x00);
+        write_spaceb(0x32, 0x00);
+        write_spaceb(0x33, 0x00);
+
+        // PT_MEMORY_A layout (15 bytes): raw uid, padding, ATQA lo/hi, SAK CL1-3.
+        uint8_t pt_mem_a[15] = {0};
+        if (uid.size() == 7) {
+            std::memcpy(pt_mem_a, uid.data(), 7);
+            pt_mem_a[10] = static_cast<uint8_t>(atqa & 0xFF);
+            pt_mem_a[11] = static_cast<uint8_t>((atqa >> 8) & 0xFF);
+            pt_mem_a[12] = static_cast<uint8_t>(sak | 0x04u);
+            pt_mem_a[13] = static_cast<uint8_t>(sak & ~0x04u);
+            pt_mem_a[14] = static_cast<uint8_t>(sak & ~0x04u);
+        } else {
+            std::memcpy(pt_mem_a, uid.data(), 4);
+            pt_mem_a[10] = static_cast<uint8_t>(atqa & 0xFF);
+            pt_mem_a[11] = static_cast<uint8_t>((atqa >> 8) & 0xFF);
+            pt_mem_a[12] = static_cast<uint8_t>(sak & ~0x04u);
+            pt_mem_a[13] = static_cast<uint8_t>(sak & ~0x04u);
+            pt_mem_a[14] = static_cast<uint8_t>(sak & ~0x04u);
+        }
+
+        if (!modify_reg_bits(0x02, 0xC0u, 0x00u)) return false;  // en | rx_en
+        delay_ms(5);
+
+        const uint8_t uid_bits = (uid.size() == 7) ? 0x10 : 0x00;
+        if (!modify_reg_bits(0x0A, uid_bits, static_cast<uint8_t>(0x30 & ~uid_bits))) return false;
+        delay_ms(5);
+
+        if (!sniff_write_pt_memory_a(pt_mem_a, sizeof(pt_mem_a))) return false;
+        delay_ms(2);
+
+        mfc_direct_cmd(0xD1);  // UNMASK_RECEIVE_DATA
+        sniff_running_ = true;
+        sniff_target_active_ = false;
+        sniff_wakeup_ = false;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+        sniff_bitrate_ = 0xFF;
+        sniff_irq_latch_ = 0;
+        sniff_mode_f_ = false;
+        sniff_keep_auto_collision_ = keep_auto_collision;
+
+        return sniff_listener_enter_off();
+#else
+        (void)uid; (void)atqa; (void)sak; (void)keep_auto_collision;
+        return false;
+#endif
+    }
+
+    bool sniff_stop_listener()
+    {
+#if defined(__linux__)
+        if (!is_open()) return false;
+        sniff_running_ = false;
+        sniff_target_active_ = false;
+        sniff_wakeup_ = false;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+        sniff_bitrate_ = 0xFF;
+        sniff_irq_latch_ = 0;
+        sniff_mode_f_ = false;
+        sniff_state_ = SniffState::Off;
+
+        mfc_direct_cmd(0xC2);                 // STOP_ALL_ACTIVITIES
+        modify_reg_bits(0x08, 0x0D, 0x00);    // restore passive-target defaults
+        write_reg(0x03, 0x00);                // mode off
+        write_reg(0x02, 0x80);                // oscillator on, RF off
+        mfc_direct_cmd(0xD0);                 // MASK_RECEIVE_DATA
+        mfc_direct_cmd(0xDB);                 // CLEAR_FIFO
+        st25r_clear_irq_regs();
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    bool sniff_listener_running() const { return sniff_running_; }
+
+    bool sniff_init_reader() { return st25r_init_nfca_reader(); }
+
+    // Poll one listener frame. Output excludes trailing CRC_A when present.
+    bool sniff_poll_listener_frame(std::vector<uint8_t> &frame, int timeout_ms = 20)
+    {
+#if defined(__linux__)
+        frame.clear();
+        if (!is_open() || !sniff_running_) return false;
+
+        const auto start = std::chrono::steady_clock::now();
+        while (true) {
+            const SniffState state_before = sniff_state_;
+            switch (sniff_state_) {
+            case SniffState::Off:    sniff_listener_update_off();         break;
+            case SniffState::Idle:   sniff_listener_update_idle(frame);   break;
+            case SniffState::Ready:  sniff_listener_update_ready();       break;
+            case SniffState::Active: if (sniff_listener_update_active(frame)) return true; break;
+            case SniffState::Halt:   sniff_listener_update_halt();        break;
+            }
+
+            if (!frame.empty()) return true;
+
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            if (elapsed >= timeout_ms) break;
+            if (sniff_state_ != state_before ||
+                sniff_state_ == SniffState::Ready ||
+                sniff_state_ == SniffState::Active) {
+                continue;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        return false;
+#else
+        (void)frame; (void)timeout_ms;
+        return false;
+#endif
+    }
+
+    // Send one listener response frame with CRC auto-appended by the ST25R3916.
+    bool sniff_send_listener_frame(const uint8_t *tx, uint8_t tx_len)
+    {
+#if defined(__linux__)
+        if (!is_open() || !sniff_running_) return false;
+        if (sniff_state_ != SniffState::Active) return false;
+        if (!tx || tx_len == 0) return false;
+
+        mfc_direct_cmd(0xDB);  // CLEAR_FIFO
+        if (!st25r_fifo_write(tx, tx_len)) return false;
+        st25r_set_ntx(tx_len, 0);
+        { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
+        if (!mfc_direct_cmd(0xC4)) return false;  // TRANSMIT_WITH_CRC
+        (void)st25r_wait_irq(0x08, 25);           // TXE best effort
+        return true;
+#else
+        (void)tx; (void)tx_len;
+        return false;
+#endif
+    }
+
+private:
+    enum class SniffState { Off, Idle, Ready, Active, Halt };
+
+    SniffState sniff_state_ = SniffState::Off;
+    bool     sniff_running_ = false;
+    bool     sniff_target_active_ = false;
+    bool     sniff_wakeup_ = false;
+    bool     sniff_data_flag_ = false;
+    int      sniff_active_idle_ticks_ = 0;
+    uint8_t  sniff_bitrate_ = 0xFF;
+    uint32_t sniff_irq_latch_ = 0;
+    uint32_t sniff_irq_mask_ = 0xFFFFFFFFu;
+    bool     sniff_mode_f_ = false;
+    bool     sniff_keep_auto_collision_ = false;
+
+    // 32-bit IRQ layout: [main<<24 | timer<<16 | error<<8 | target]
+    static constexpr uint32_t SNF_I_OSC32     = (0x80u << 24);
+    static constexpr uint32_t SNF_I_RXS32     = (0x20u << 24);
+    static constexpr uint32_t SNF_I_RXE32     = (0x10u << 24);
+    static constexpr uint32_t SNF_I_EON32     = (0x10u << 16);
+    static constexpr uint32_t SNF_I_EOF32     = (0x08u << 16);
+    static constexpr uint32_t SNF_I_NFCT32    = (0x01u << 16);
+    static constexpr uint32_t SNF_I_CRC32     = (0x80u << 8);
+    static constexpr uint32_t SNF_I_PAR32     = (0x40u << 8);
+    static constexpr uint32_t SNF_I_ERR232    = (0x20u << 8);
+    static constexpr uint32_t SNF_I_ERR132    = (0x10u << 8);
+    static constexpr uint32_t SNF_I_RXE_PTA32 = 0x10u;
+    static constexpr uint32_t SNF_I_WU_F32    = 0x08u;
+    static constexpr uint32_t SNF_I_WU_AX32   = 0x02u;
+    static constexpr uint32_t SNF_I_WU_A32    = 0x01u;
+
+    static constexpr uint8_t SNF_MODE_LISTEN_NFCA = 0x88;  // targ | (0x01 << 3)
+
+    static constexpr uint32_t SNF_LISTENER_MODE_IRQ =
+        SNF_I_WU_A32 | SNF_I_WU_AX32 | SNF_I_WU_F32 | SNF_I_RXE_PTA32;
+    static constexpr uint32_t SNF_LISTENER_DEFAULT_IRQ =
+        SNF_I_NFCT32 | SNF_I_RXS32 | SNF_I_EON32 | SNF_I_EOF32 |
+        SNF_I_CRC32 | SNF_I_ERR132 | SNF_I_ERR232 | SNF_I_PAR32;
+
+    bool sniff_write_pt_memory_a(const uint8_t *data, uint8_t len)
+    {
+        if (!data || len == 0 || len > 15) return false;
+        uint8_t tx[16] = {0};
+        uint8_t rx[16] = {0};
+        tx[0] = 0xA0;  // OP_LOAD_PT_MEMORY_A_CONFIG
+        std::memcpy(tx + 1, data, len);
+        return spi_transfer(tx, rx, static_cast<size_t>(len) + 1);
+    }
+
+    uint32_t sniff_read_irq32()
+    {
+        uint8_t m = 0, t = 0, e = 0, p = 0;
+        if (!st25r_read_reg(0x1A, m)) return 0;
+        if (!st25r_read_reg(0x1B, t)) return 0;
+        if (!st25r_read_reg(0x1C, e)) return 0;
+        if (!st25r_read_reg(0x1D, p)) return 0;
+        return (static_cast<uint32_t>(m) << 24) | (static_cast<uint32_t>(t) << 16) |
+               (static_cast<uint32_t>(e) << 8) | static_cast<uint32_t>(p);
+    }
+
+    bool sniff_read_mask_interrupts(uint32_t &value)
+    {
+        uint8_t main = 0, timer = 0, err = 0, pta = 0;
+        if (!st25r_read_reg(0x16, main)) return false;
+        if (!st25r_read_reg(0x17, timer)) return false;
+        if (!st25r_read_reg(0x18, err)) return false;
+        if (!st25r_read_reg(0x19, pta)) return false;
+        value = (static_cast<uint32_t>(main) << 24) | (static_cast<uint32_t>(timer) << 16) |
+                (static_cast<uint32_t>(err) << 8) | static_cast<uint32_t>(pta);
+        return true;
+    }
+
+    bool sniff_write_mask_interrupts(uint32_t value)
+    {
+        const bool ok = st25r_write_reg(0x16, static_cast<uint8_t>((value >> 24) & 0xFF)) &&
+                        st25r_write_reg(0x17, static_cast<uint8_t>((value >> 16) & 0xFF)) &&
+                        st25r_write_reg(0x18, static_cast<uint8_t>((value >> 8) & 0xFF)) &&
+                        st25r_write_reg(0x19, static_cast<uint8_t>(value & 0xFF));
+        if (ok) sniff_irq_mask_ = value;
+        return ok;
+    }
+
+    bool sniff_enable_interrupts(uint32_t mask_bits)
+    {
+        uint32_t current = sniff_irq_mask_;
+        if (current == 0xFFFFFFFFu) (void)sniff_read_mask_interrupts(current);
+        return sniff_write_mask_interrupts(current & ~mask_bits);
+    }
+
+    bool sniff_disable_interrupts(uint32_t mask_bits)
+    {
+        uint32_t current = sniff_irq_mask_;
+        if (current == 0xFFFFFFFFu) (void)sniff_read_mask_interrupts(current);
+        return sniff_write_mask_interrupts(current | mask_bits);
+    }
+
+    uint32_t sniff_take_irq(uint32_t mask_bits)
+    {
+        const uint32_t latest = sniff_read_irq32();
+        if (latest) sniff_irq_latch_ |= latest;
+        const uint32_t hit = sniff_irq_latch_ & mask_bits;
+        if (hit) sniff_irq_latch_ &= ~hit;
+        return hit;
+    }
+
+    bool sniff_is_extra_field()
+    {
+        uint8_t v = 0;
+        return st25r_read_reg(0x31, v) && ((v & 0x40u) != 0);
+    }
+
+    bool sniff_listener_enter_off()
+    {
+        if (!is_open()) return false;
+        sniff_state_ = SniffState::Off;
+        sniff_target_active_ = false;
+        sniff_wakeup_ = false;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+        sniff_bitrate_ = 0xFF;
+
+        mfc_direct_cmd(0xC2);                 // STOP_ALL_ACTIVITIES
+        modify_reg_bits(0x02, 0x03, 0x00);    // external field detector auto mode
+        modify_reg_bits(0x02, 0x40, 0x00);    // set rx_en
+        modify_reg_bits(0x08, 0x00, 0x01);    // enable auto response for NFC-A
+        mfc_direct_cmd(0xCD);                 // GO_TO_SENSE
+        modify_reg_bits(0x05, 0x00, 0x20);    // clear nfc_f0
+
+        sniff_write_mask_interrupts(0xFFFFFFFFu);
+        st25r_clear_irq_regs();
+        sniff_enable_interrupts(SNF_I_OSC32 | SNF_LISTENER_DEFAULT_IRQ | SNF_LISTENER_MODE_IRQ);
+
+        modify_reg_bits(0x0A, 0x80, 0x00);    // set no_crc_rx
+        modify_reg_bits(0x03, 0xC8, 0x30);    // NFC-A target config
+
+        if (sniff_is_extra_field()) return sniff_listener_enter_idle();
+        modify_reg_bits(0x02, 0xC0, 0x00);    // keep osc/rx on
+        return true;
+    }
+
+    bool sniff_listener_enter_idle()
+    {
+        if (!is_open()) return false;
+        uint8_t op = 0, aux = 0;
+        sniff_state_ = SniffState::Idle;
+        sniff_target_active_ = false;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+
+        if (st25r_read_reg(0x02, op) && ((op & 0x80u) == 0)) {
+            modify_reg_bits(0x02, 0xC0, 0x00);  // set en | rx_en
+            if (st25r_read_reg(0x31, aux) && ((aux & 0x10u) == 0)) {
+                if ((st25r_wait_irq(0x80, 1000) & 0x80u) == 0) {
+                    return sniff_listener_enter_off();
+                }
+            }
+        } else {
+            (void)sniff_take_irq(SNF_I_OSC32);
+        }
+
+        modify_reg_bits(0x0A, 0x80, 0x00);    // set no_crc_rx
+        modify_reg_bits(0x08, 0x00, 0x01);    // enable auto response for NFC-A
+        mfc_direct_cmd(0xCD);                 // GO_TO_SENSE
+        mfc_direct_cmd(0xDB);                 // CLEAR_FIFO
+        mfc_direct_cmd(0xD1);                 // UNMASK_RECEIVE_DATA
+        sniff_wakeup_ = false;
+        return true;
+    }
+
+    bool sniff_listener_enter_ready()
+    {
+        if (!is_open()) return false;
+        sniff_state_ = SniffState::Ready;
+        sniff_data_flag_ = false;
+        sniff_target_active_ = false;
+
+        if (sniff_take_irq(SNF_I_EOF32)) return sniff_listener_enter_off();
+
+        modify_reg_bits(0x0A, 0x00, 0x80);    // clear no_crc_rx
+        if (sniff_bitrate_ <= 2) {
+            const uint8_t br = sniff_bitrate_ & 0x03u;
+            write_reg(0x04, static_cast<uint8_t>((br << 4) | br));
+        }
+        modify_reg_bits(0x02, 0x00, 0x04);    // clear wakeup bit
+        write_reg(0x03, SNF_MODE_LISTEN_NFCA);
+        return true;
+    }
+
+    bool sniff_listener_enter_active()
+    {
+        if (!is_open()) return false;
+        sniff_state_ = SniffState::Active;
+        sniff_target_active_ = true;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+
+        modify_reg_bits(0x08, 0x01, 0x00);    // disable auto response for NFC-A
+        (void)sniff_take_irq(SNF_I_PAR32 | SNF_I_CRC32 | SNF_I_ERR232 | SNF_I_ERR132);
+        sniff_enable_interrupts(SNF_I_RXE32);
+        return true;
+    }
+
+    bool sniff_listener_enter_halt()
+    {
+        if (!is_open()) return false;
+        sniff_state_ = SniffState::Halt;
+        sniff_target_active_ = false;
+        sniff_data_flag_ = false;
+        sniff_active_idle_ticks_ = 0;
+
+        modify_reg_bits(0x08, 0x00, 0x01);    // enable auto response for NFC-A
+        mfc_direct_cmd(0xCE);                 // GO_TO_SLEEP
+        modify_reg_bits(0x03, 0xC8, 0x30);
+        modify_reg_bits(0x05, 0x00, 0x20);    // clear nfc_f0
+        mfc_direct_cmd(0xD1);                 // UNMASK_RECEIVE_DATA
+        sniff_write_mask_interrupts(0xFFFFFFFFu);
+        sniff_enable_interrupts(SNF_LISTENER_DEFAULT_IRQ | SNF_LISTENER_MODE_IRQ);
+
+        if (!sniff_is_extra_field()) return sniff_listener_enter_off();
+        return true;
+    }
+
+    bool sniff_listener_update_off()
+    {
+        if (sniff_take_irq(SNF_I_EON32) & SNF_I_EON32) {
+            return sniff_listener_enter_idle();
+        }
+        return true;
+    }
+
+    bool sniff_listener_update_idle(std::vector<uint8_t> &frame)
+    {
+        frame.clear();
+        uint32_t irq32 = sniff_take_irq(SNF_I_NFCT32 | SNF_I_RXE32 | SNF_I_EOF32 | SNF_I_RXE_PTA32);
+        if (!irq32) return true;
+
+        if (irq32 & SNF_I_NFCT32) {
+            uint8_t br = 0;
+            if (st25r_read_reg(0x24, br)) {
+                br = static_cast<uint8_t>((br >> 4) & 0x03);
+                if (br > 2) br = 2;
+                sniff_bitrate_ = br;
+            }
+        }
+
+        if ((irq32 & SNF_I_EOF32) && !sniff_data_flag_) {
+            uint16_t fifo_cnt = 0;
+            if (st25r_read_fifo_count(fifo_cnt) && fifo_cnt > 0) {
+                uint8_t raw[16] = {0};
+                const uint16_t to_read = std::min<uint16_t>(fifo_cnt, sizeof(raw));
+                if (st25r_fifo_read(raw, static_cast<uint8_t>(to_read))) {
+                    if ((to_read > 0) && (raw[0] == 0x26u || raw[0] == 0x52u)) {
+                        sniff_bitrate_ = 0;
+                        mfc_direct_cmd(0xDB);  // CLEAR_FIFO
+                        mfc_direct_cmd(0xD1);  // UNMASK_RECEIVE_DATA
+                        return sniff_listener_enter_ready();
+                    }
+                    if (to_read > 0) {
+                        const uint16_t use_len = (to_read > 2) ? static_cast<uint16_t>(to_read - 2) : to_read;
+                        if (use_len > 0) {
+                            frame.assign(raw, raw + use_len);
+                            sniff_data_flag_ = true;
+                            mfc_direct_cmd(0xDB);
+                            mfc_direct_cmd(0xD1);
+                            (void)sniff_listener_enter_active();
+                            return true;
+                        }
+                    }
+                }
+            }
+            mfc_direct_cmd(0xDB);  // CLEAR_FIFO
+            mfc_direct_cmd(0xD1);  // UNMASK_RECEIVE_DATA
+            return true;
+        }
+
+        if ((irq32 & SNF_I_RXE32) && sniff_bitrate_ != 0xFF) {
+            irq32 |= sniff_take_irq(SNF_I_RXE32 | SNF_I_EOF32 | SNF_I_CRC32 | SNF_I_PAR32 |
+                                    SNF_I_ERR232 | SNF_I_ERR132);
+            if (irq32 & (SNF_I_CRC32 | SNF_I_PAR32 | SNF_I_ERR132)) {
+                mfc_direct_cmd(0xDB);
+                mfc_direct_cmd(0xD1);
+                modify_reg_bits(0x02, 0x00, 0x08);  // clear tx_en
+                return true;
+            }
+            uint16_t fifo_cnt = 0;
+            if (st25r_read_fifo_count(fifo_cnt) && fifo_cnt > 0) {
+                uint8_t raw[96] = {0};
+                const uint16_t to_read = std::min<uint16_t>(fifo_cnt, sizeof(raw));
+                if (st25r_fifo_read(raw, static_cast<uint8_t>(to_read))) {
+                    const uint16_t use_len = (to_read > 2) ? static_cast<uint16_t>(to_read - 2) : to_read;
+                    sniff_data_flag_ = (use_len > 0);
+                }
+            }
+        }
+
+        if ((irq32 & SNF_I_RXE_PTA32) && sniff_bitrate_ == 0) {
+            uint8_t pta = 0;
+            if (st25r_read_reg(0x21, pta) && ((pta & 0x0Fu) > 0x01u)) {
+                return sniff_listener_enter_ready();
+            }
+        }
+
+        return true;
+    }
+
+    bool sniff_listener_update_ready()
+    {
+        const uint32_t wake_irq = sniff_wakeup_ ? SNF_I_WU_AX32 : SNF_I_WU_A32;
+        uint32_t irq32 = sniff_take_irq(SNF_I_EOF32 | wake_irq);
+        if (!irq32) return true;
+
+        if (irq32 & SNF_I_EOF32) {
+            mfc_direct_cmd(0xDB);
+            mfc_direct_cmd(0xD1);
+            return sniff_listener_enter_idle();
+        }
+        if (irq32 & (SNF_I_WU_A32 | SNF_I_WU_AX32)) {
+            if (sniff_keep_auto_collision_) return true;
+            return sniff_listener_enter_active();
+        }
+        return true;
+    }
+
+    bool sniff_listener_update_active(std::vector<uint8_t> &frame)
+    {
+        frame.clear();
+        uint32_t irq32 = sniff_take_irq(SNF_I_EOF32 | SNF_I_RXE32);
+        if (!irq32) return false;
+
+        if (irq32 & SNF_I_RXE32) {
+            irq32 |= sniff_take_irq(SNF_I_PAR32 | SNF_I_CRC32 | SNF_I_ERR232 | SNF_I_ERR132);
+            uint16_t fifo_cnt = 0;
+            if (!st25r_read_fifo_count(fifo_cnt) || fifo_cnt == 0) return false;
+
+            const bool bad_frame =
+                ((irq32 & (SNF_I_PAR32 | SNF_I_CRC32 | SNF_I_ERR132 | SNF_I_ERR232)) || fifo_cnt <= 2);
+            if (bad_frame) {
+                uint8_t raw[96] = {0};
+                const uint16_t to_read = std::min<uint16_t>(fifo_cnt, sizeof(raw));
+                (void)st25r_fifo_read(raw, static_cast<uint8_t>(to_read));
+                mfc_direct_cmd(0xDB);
+                mfc_direct_cmd(0xD1);
+                if (sniff_wakeup_) (void)sniff_listener_enter_halt();
+                else               (void)sniff_listener_enter_idle();
+                return false;
+            }
+
+            const uint16_t payload_len = static_cast<uint16_t>(fifo_cnt - 2);
+            const uint16_t to_read = std::min<uint16_t>(payload_len, 96);
+            uint8_t raw[96] = {0};
+            if (st25r_fifo_read(raw, static_cast<uint8_t>(to_read))) {
+                sniff_data_flag_ = true;
+                frame.assign(raw, raw + to_read);
+                if (!frame.empty()) return true;
+            }
+        }
+
+        if (irq32 & SNF_I_EOF32) {
+            (void)sniff_listener_enter_off();
+            return false;
+        }
+        return false;
+    }
+
+    bool sniff_listener_update_halt()
+    {
+        uint32_t irq32 = sniff_take_irq(SNF_I_NFCT32 | SNF_I_RXE32 | SNF_I_EOF32 | SNF_I_RXE_PTA32);
+        if (!irq32) return true;
+
+        if ((irq32 & SNF_I_NFCT32) && sniff_bitrate_ == 0xFF) {
+            uint8_t br = 0;
+            if (st25r_read_reg(0x24, br)) {
+                br = static_cast<uint8_t>((br >> 4) & 0x03);
+                if (br > 2) br = 2;
+                sniff_bitrate_ = br;
+            }
+        }
+        if (irq32 & SNF_I_EOF32) return sniff_listener_enter_off();
+        if ((irq32 & SNF_I_RXE32) && sniff_bitrate_ != 0xFF) {
+            mfc_direct_cmd(0xDB);
+            mfc_direct_cmd(0xD1);
+            return true;
+        }
+        if ((irq32 & SNF_I_RXE_PTA32) && sniff_bitrate_ == 0) {
+            uint8_t pta = 0;
+            if (st25r_read_reg(0x21, pta) && ((pta & 0x0Fu) > 0x09u)) {
+                sniff_wakeup_ = true;
+                return sniff_listener_enter_ready();
+            }
+        }
+        return true;
+    }
 };
 
 } // namespace nfc_app

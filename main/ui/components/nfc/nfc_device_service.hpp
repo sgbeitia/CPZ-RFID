@@ -3116,6 +3116,13 @@ public:
                 i2c_device_->stopEmulation();
             }
         }
+        // M5 NFC CAP (ST25R3916 over SPI) sniffer: stop the listener and, when
+        // asked, bring the transceiver back to NFC-A reader mode so normal
+        // scan/dump keeps working after a sniff session.
+        if (spi_device_ && spi_device_->is_open() && spi_device_->sniff_listener_running()) {
+            spi_device_->sniff_stop_listener();
+            if (reset_reader_mode) spi_device_->sniff_init_reader();
+        }
         nfc_unit_mfkey_sniff_running_.store(false);
     }
 
@@ -3252,6 +3259,136 @@ public:
         return true;
     }
 
+    // MFKey32v2 nonce-collection worker for the M5 NFC CAP (ST25R3916 over SPI).
+    // Mirrors nfcunit_mfkey_sniff_worker but drives the SPI listener; captured
+    // nonces are pushed to the shared nfc_unit_mfkey_entries_ store so the
+    // existing mfkey32v2 crack path (perform_hw_mfkey) consumes them unchanged.
+    void st25r_spi_mfkey_sniff_worker(uint32_t uid)
+    {
+        NfcHexLog::get().log_event("mfkey32v2", "ST25R(SPI) sniff worker started");
+
+        uint16_t weak_nonce_state = static_cast<uint16_t>(std::random_device{}());
+        uint32_t last_nt = 0;
+        bool pending_auth = false;
+        uint8_t pending_sector = 0;
+        uint8_t pending_key_type = 0;
+        uint32_t pending_nt = 0;
+
+        while (!nfc_unit_mfkey_sniff_cancel_.load()) {
+            NfcSpiDevice *dev = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                dev = spi_device_.get();
+            }
+            if (!dev || !dev->is_open() || !dev->sniff_listener_running()) break;
+
+            std::vector<uint8_t> frame;
+            if (!dev->sniff_poll_listener_frame(frame, 25)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+
+            NfcHexLog::get().log_rx("MFKEY-SPI", frame.data(), frame.size());
+
+            if (frame.size() >= 2 && (frame[0] == 0x60 || frame[0] == 0x61)) {
+                pending_auth = true;
+                pending_sector = mfc_block_to_sector(frame[1]);
+                pending_key_type = (frame[0] == 0x61) ? 1 : 0;
+                pending_nt = mfclassic_make_weak_nonce(&weak_nonce_state);
+                if (pending_nt == 0 || pending_nt == last_nt || !mfclassic_is_weak_prng_nonce(pending_nt)) {
+                    pending_nt = mfclassic_make_weak_nonce(&weak_nonce_state);
+                }
+                if (pending_nt == 0) pending_nt = 0x1AD31AD3;
+                last_nt = pending_nt;
+
+                uint8_t nt_resp[4] = {
+                    static_cast<uint8_t>(pending_nt & 0xFF),
+                    static_cast<uint8_t>((pending_nt >> 8) & 0xFF),
+                    static_cast<uint8_t>((pending_nt >> 16) & 0xFF),
+                    static_cast<uint8_t>((pending_nt >> 24) & 0xFF),
+                };
+                dev->sniff_send_listener_frame(nt_resp, sizeof(nt_resp));
+                NfcHexLog::get().log_tx("MFKEY-SPI", nt_resp, sizeof(nt_resp));
+                continue;
+            }
+
+            if (pending_auth && frame.size() >= 8) {
+                NfcUnitMfkeyEntry e;
+                e.uid = uid;
+                e.nt = pending_nt;
+                e.nr = read_le_u32(frame.data());
+                e.ar = read_le_u32(frame.data() + 4);
+                e.sector = pending_sector;
+                e.key_type = pending_key_type;
+                {
+                    std::lock_guard<std::mutex> lk(nfc_unit_mfkey_mutex_);
+                    nfc_unit_mfkey_entries_.push_back(e);
+                }
+                char line[96];
+                std::snprintf(line, sizeof(line), "ST25R nonce s%u%c nt=%08X nr=%08X ar=%08X",
+                              static_cast<unsigned>(e.sector), e.key_type ? 'B' : 'A',
+                              e.nt, e.nr, e.ar);
+                NfcHexLog::get().log_event("mfkey32v2", line);
+
+                uint8_t at_resp[4] = {0, 0, 0, 0};
+                dev->sniff_send_listener_frame(at_resp, sizeof(at_resp));
+                NfcHexLog::get().log_tx("MFKEY-SPI", at_resp, sizeof(at_resp));
+                pending_auth = false;
+            }
+        }
+
+        nfc_unit_mfkey_sniff_running_.store(false);
+        NfcHexLog::get().log_event("mfkey32v2", "ST25R(SPI) sniff worker stopped");
+    }
+
+    bool start_st25r_mfkey_sniffer(std::string *error = nullptr)
+    {
+        // Best-effort stop stale worker before a new sniff session.
+        nfc_unit_mfkey_sniff_cancel_.store(true);
+        if (nfc_unit_mfkey_sniff_thread_.joinable()) {
+            nfc_unit_mfkey_sniff_thread_.join();
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!spi_device_ || !spi_device_->is_open()) {
+            if (error) *error = "NFC CAP (SPI) not connected";
+            return false;
+        }
+
+        std::string uid_hex = mfkey_sniff_uid_hex_;
+        if (uid_hex.size() < 8) uid_hex = "11223344";
+        uid_hex = keep_hex_chars_upper(uid_hex);
+        if (uid_hex.size() < 8) uid_hex = "11223344";
+        uid_hex = uid_hex.substr(0, 8);
+
+        uint8_t uid[4] = {};
+        for (int i = 0; i < 4; ++i) {
+            uid[i] = static_cast<uint8_t>(std::stoul(uid_hex.substr(i * 2, 2), nullptr, 16));
+        }
+        const uint32_t uid_u32 = static_cast<uint32_t>(std::stoul(uid_hex, nullptr, 16));
+
+        const std::vector<uint8_t> uid_vec = {uid[0], uid[1], uid[2], uid[3]};
+        const bool emu_ok = spi_device_->sniff_start_listener_a(uid_vec, kNfcUnitMfc1kAtqa, kNfcUnitMfc1kSak);
+        if (!emu_ok) {
+            if (error) *error = "NFC CAP listener init failed";
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(nfc_unit_mfkey_mutex_);
+            nfc_unit_mfkey_entries_.clear();
+        }
+        nfc_unit_mfkey_uid_ = uid_u32;
+        nfc_unit_mfkey_sniff_cancel_.store(false);
+        nfc_unit_mfkey_sniff_running_.store(true);
+        nfc_unit_mfkey_sniff_thread_ = std::thread([this, uid_u32]() {
+            st25r_spi_mfkey_sniff_worker(uid_u32);
+        });
+
+        if (error) error->clear();
+        return true;
+    }
+
     // Synchronously set sniffer slot UID from 8-char hex string (e.g. "DEADBEEF").
     // Builds block0: uid[4] + BCC[1] + SAK(0x08)[1] + ATQA(0x04,0x00)[2] + pad[8]
     bool hw_sniff_set_uid(const std::string &uid_hex)
@@ -3286,6 +3423,12 @@ public:
             return true;
         }
 
+        // M5 NFC CAP (SPI): the UID is applied when the listener is armed in
+        // start_st25r_mfkey_sniffer(); just keep the stored hex above.
+        if (kind == DeviceKind::ST25RNFC) {
+            return true;
+        }
+
         if (!transport_raw || !transport_raw->is_open()) return false;
         Pn532KillerClient client(transport_raw);
         return client.sniff_set_uid(block0);
@@ -3312,6 +3455,19 @@ public:
             }
             std::string err;
             const bool ok = start_nfcunit_mfkey_sniffer(&err);
+            if (!ok && !err.empty()) NfcHexLog::get().log_event("mfkey32v2", err.c_str());
+            return ok;
+        }
+
+        if (kind == DeviceKind::ST25RNFC) {
+            // M5 NFC CAP (ST25R3916 over SPI): NFC-A card-emulation sniffer.
+            // Only the no-card mfkey32v2 flow is supported (same as NFC Unit).
+            if (with_card) {
+                NfcHexLog::get().log_event("mfkey64", "NFC CAP (SPI) does not support card-present mfkey64 flow");
+                return false;
+            }
+            std::string err;
+            const bool ok = start_st25r_mfkey_sniffer(&err);
             if (!ok && !err.empty()) NfcHexLog::get().log_event("mfkey32v2", err.c_str());
             return ok;
         }
@@ -7878,9 +8034,11 @@ private:
         std::vector<MfkeyResult> results;
 
         std::vector<Pn532KillerClient::MfkeyEntry> entries;
-        if (kind == DeviceKind::NFCUnit) {
+        if (kind == DeviceKind::NFCUnit || kind == DeviceKind::ST25RNFC) {
             if (with_card) {
-                NfcHexLog::get().log_event("mfkey64", "NFCUnit path supports mfkey32v2 only");
+                NfcHexLog::get().log_event("mfkey64",
+                    kind == DeviceKind::ST25RNFC ? "NFC CAP (SPI) path supports mfkey32v2 only"
+                                                 : "NFCUnit path supports mfkey32v2 only");
             } else {
                 std::vector<NfcUnitMfkeyEntry> local_entries;
                 {

@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.8-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.1.9-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.8-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.8-1_arm64.deb`.
+Manual install: copy `release/rfid_0.1.9-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.1.9-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -55,10 +55,18 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 > whose key is found are read block by block. If no key authenticates and the
 > card is a magic **Gen1A**, it falls back to the magic backdoor. For cards with
 > non-default keys, add the keys (key list) or recover them first (MFKey). NTAG/
-> MIFARE Ultralight and ISO15693 dump normally on the CAP. Since 0.1.8 a MIFARE
+> MIFARE Ultralight and ISO15693 dump normally on the CAP. Since 0.1.9 a MIFARE
 > Classic whose SAK is mis-read as `00` by the reader is still recognised from
 > its ATQA (`0x0002` = 4K, `0x0004` = 1K), so the crypto1 path and the correct
 > sector count (40 for 4K) are used even when the SAK is unreliable.
+>
+> **M5 NFC CAP + MFKey sniffing (since 0.1.9):** the CAP can now run the
+> **MFKey32v2** nonce-collection sniffer. The ST25R3916 is put into NFC-A
+> card-emulation (passive target) mode so a MIFARE Classic reader authenticates
+> against the emulated card; the reader's weak-nonce auth exchange is captured
+> and cracked offline with `mfkey32v2`. Only the no-card MFKey32v2 flow is
+> supported on the CAP (as on the NFC Unit); card-present MFKey64 still requires
+> a PN532Killer.
 
 ## Supported Protocols & Operations
 
