@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.1.9-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.2.0-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.1.9-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.1.9-1_arm64.deb`.
+Manual install: copy `release/rfid_0.2.0-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.2.0-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -64,9 +64,22 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 > **MFKey32v2** nonce-collection sniffer. The ST25R3916 is put into NFC-A
 > card-emulation (passive target) mode so a MIFARE Classic reader authenticates
 > against the emulated card; the reader's weak-nonce auth exchange is captured
-> and cracked offline with `mfkey32v2`. Only the no-card MFKey32v2 flow is
-> supported on the CAP (as on the NFC Unit); card-present MFKey64 still requires
-> a PN532Killer.
+> and cracked offline with `mfkey32v2`. The no-card MFKey32v2 flow is supported
+> on the CAP (as on the NFC Unit). Classic sniff-based MFKey64 (replaying a
+> genuine reader↔card exchange) still needs a PN532Killer, because a single
+> ST25R3916 cannot passively eavesdrop that exchange.
+>
+> **M5 NFC CAP + nested attack (since 0.2.0):** the CAP's card-present slot now
+> runs an **active nested crypto1 attack** — the single-device equivalent of
+> MFKey64's goal. Given one key the card already accepts (default dictionary or
+> your key list) as an anchor, the CAP authenticates to the known sector and
+> drives *nested* authentications against the remaining sectors; each target
+> answers with its nonce encrypted under its own key, which the on-device
+> collector plus the `nested` solver turn back into the sector key (confirmed by
+> a real authentication). No PN532Killer and no sniffing required — only the CAP
+> and a card with at least one known key. PRNG timing on the CAP is calibrated
+> against the known sector and absorbed by a search window; weak-PRNG cards are
+> the primary target.
 
 ## Supported Protocols & Operations
 

@@ -378,6 +378,15 @@ private:
                kind == nfc_app::DeviceKind::ST25RNFC;
     }
 
+    // True when the connected reader is the M5 NFC CAP (ST25R3916 over SPI).
+    // On the CAP the card-present slot runs the active nested crypto1 attack
+    // instead of the sniff-based MFKey64 (which the single transceiver cannot do).
+    bool is_cap_device() const
+    {
+        return effective_emu_device_kind(service_.connection_state()) ==
+               nfc_app::DeviceKind::ST25RNFC;
+    }
+
     int read_scroll_max_offset() const
     {
         if (read_uses_uhf_table()) {
@@ -4180,7 +4189,14 @@ private:
               "PN532Killer sniff read with card",
               "present → recover key."}},
         };
-        const auto &d = descs[tools_idx_];
+        // On the M5 NFC CAP the card-present slot is the active nested attack,
+        // not the sniff-based MFKey64, so describe what it actually does.
+        static const ToolDesc cap_nested_desc =
+            {{"Nested crypto1 attack (CAP).",
+              "Uses 1 known key as anchor, drives",
+              "nested auths -> recover sector keys."}};
+        const bool cap_nested = (tools_idx_ == 3) && is_cap_device();
+        const auto &d = cap_nested ? cap_nested_desc : descs[tools_idx_];
         for (int i = 0; i < 3; ++i) {
             create_text(card, 8, 24 + i * 18, d.lines[i], 0xD8D8D8, 11);
         }
@@ -4487,7 +4503,8 @@ private:
     void render_mfkey_wizard(lv_obj_t *parent)
     {
         const bool with_card = (active_tool_idx_ == 3);
-        const char *title    = with_card ? "MFkey64" : "MFKey32v2";
+        const bool cap_nested = with_card && is_cap_device();
+        const char *title    = with_card ? (cap_nested ? "Nested" : "MFkey64") : "MFKey32v2";
 
         // Title bar with step indicator
         create_text(parent, 8, 4, title, 0xFFFFFF, 12);
@@ -4535,6 +4552,39 @@ private:
                 create_text(parent, 8, 22, "(3) Calculating keys", 0xF7A600, 11);
                 create_text(parent, 8, 38, buf32, 0xF7A600, 12);
                 create_text(parent, 8, 56, "Running mfkey32v2 on nonce pairs...", 0xD8D8D8, 11);
+                break;
+            }
+            default:
+                render_mfkey_results(parent);
+                break;
+            }
+        } else if (cap_nested) {
+        // ── Nested attack (M5 NFC CAP) ───────────────────────────────────────
+            switch (mfkey_step_) {
+            case 0: {
+                create_text(parent, 8, 22, "(1) Nested crypto1 attack", 0xF7A600, 11);
+                create_text(parent, 8, 38, "Needs ONE known key (dictionary or", 0xD8D8D8, 11);
+                create_text(parent, 8, 54, "your key list) to anchor from.", 0xD8D8D8, 11);
+                create_text(parent, 8, 70, "Hold the card on the CAP, press Enter.", 0x8DB6FF, 11);
+                create_text(parent, 8, 90, "Enter:start  ESC:back", 0x7A7A7A, 10);
+                break;
+            }
+            case 1: {
+                create_text(parent, 8, 22, "(2) Ready", 0xF7A600, 11);
+                create_text(parent, 8, 38, "Keep the card still on the CAP.", 0xD8D8D8, 11);
+                create_text(parent, 8, 54, "Recovers remaining sector keys by", 0xD8D8D8, 11);
+                create_text(parent, 8, 70, "driving nested auths itself.", 0xD8D8D8, 11);
+                create_text(parent, 8, 86, "Enter:run attack  ESC:back", 0x7A7A7A, 10);
+                break;
+            }
+            case 2: {
+                const int pctn = service_.hw_mfkey_progress();
+                char bufn[48];
+                std::snprintf(bufn, sizeof(bufn), "Recovering... %d%%", pctn);
+                create_text(parent, 8, 22, "(3) Nested recovery", 0xF7A600, 11);
+                create_text(parent, 8, 38, bufn, 0xF7A600, 12);
+                create_text(parent, 8, 56, "Collecting nonces + solving keys...", 0xD8D8D8, 11);
+                create_text(parent, 8, 72, "Keep the card on the CAP.", 0x8DB6FF, 11);
                 break;
             }
             default:
@@ -6448,29 +6498,34 @@ private:
             }
             }
         } else {
-            // ── mfkey64 flow ────────────────────────────────────────────────
+            // ── mfkey64 flow (M5 NFC CAP: nested attack) ─────────────────────
+            const bool cap_nested = is_cap_device();
             switch (mfkey_step_) {
             case 0: {
-                // Ready: Enter enters card-present sniffer mode
+                // Ready: Enter enters card-present sniffer mode (CAP: nested prep)
                 if (key == KEY_ENTER) {
                     if (!service_.hw_sniff_enter_mode(true)) {
-                        ui_message_ = "Failed to enter sniffer mode — device connected?";
+                        ui_message_ = cap_nested
+                            ? "Nested: device not connected?"
+                            : "Failed to enter sniffer mode — device connected?";
                         return;
                     }
                     mfkey_step_ = 1;
-                    ui_message_ = "Sniffer active (card-present). Hold card near reader.";
+                    ui_message_ = cap_nested
+                        ? "Nested ready. Keep card on the CAP."
+                        : "Sniffer active (card-present). Hold card near reader.";
                 }
                 break;
             }
             case 1: {
-                // Sniffer active — Enter stops and cracks
+                // Sniffer active — Enter stops and cracks (CAP: run nested attack)
                 if (key == KEY_ENTER) {
                     service_.hw_switch_to_reader_mode();
                     mfkey_results_.clear();
                     mfkey_result_idx_ = 0;
                     if (service_.hw_start_mfkey_async(true)) {
                         mfkey_step_ = 2;
-                        ui_message_ = "MFkey64 cracking...";
+                        ui_message_ = cap_nested ? "Nested attack running..." : "MFkey64 cracking...";
                     } else {
                         ui_message_ = "Not connected or already running";
                     }

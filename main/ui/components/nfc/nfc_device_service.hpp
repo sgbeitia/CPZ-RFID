@@ -3460,12 +3460,24 @@ public:
         }
 
         if (kind == DeviceKind::ST25RNFC) {
-            // M5 NFC CAP (ST25R3916 over SPI): NFC-A card-emulation sniffer.
-            // Only the no-card mfkey32v2 flow is supported (same as NFC Unit).
+            // M5 NFC CAP (ST25R3916 over SPI).
             if (with_card) {
-                NfcHexLog::get().log_event("mfkey64", "NFC CAP (SPI) does not support card-present mfkey64 flow");
+                // Card-present slot = active nested crypto1 attack. No emulation
+                // to arm here — the attack drives itself in the crack step — but
+                // make sure we are in reader mode, then report ready.
+                std::lock_guard<std::mutex> lk(mutex_);
+                if (spi_device_ && spi_device_->is_open()) {
+                    if (spi_device_->sniff_listener_running()) {
+                        spi_device_->sniff_stop_listener();
+                    }
+                    spi_device_->sniff_init_reader();
+                    NfcHexLog::get().log_event("nested", "NFC CAP ready for nested attack");
+                    return true;
+                }
+                NfcHexLog::get().log_event("nested", "no SPI device open");
                 return false;
             }
+            // No-card slot = NFC-A card-emulation MFKey32v2 sniffer.
             std::string err;
             const bool ok = start_st25r_mfkey_sniffer(&err);
             if (!ok && !err.empty()) NfcHexLog::get().log_event("mfkey32v2", err.c_str());
@@ -8031,6 +8043,15 @@ private:
             transport_raw = transport_.get();
             kind = connection_.device_kind;
         }
+
+        // M5 NFC CAP card-present slot = active nested crypto1 attack (the
+        // single-device equivalent of MFKey64). It drives the attack itself and
+        // publishes its own results, so return once it is done.
+        if (with_card && kind == DeviceKind::ST25RNFC) {
+            perform_nested_attack();
+            return;
+        }
+
         std::vector<MfkeyResult> results;
 
         std::vector<Pn532KillerClient::MfkeyEntry> entries;
@@ -8180,6 +8201,187 @@ private:
         if (key.size() < 12) key = std::string(12 - key.size(), '0') + key;
         for (char &c : key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
         return key.size() == 12 ? key : std::string{};
+    }
+
+    // Normalize a hex key fragment to an uppercase 12-char string (or empty).
+    static std::string normalize_key_hex12(std::string key)
+    {
+        if (key.size() < 12) key = std::string(12 - key.size(), '0') + key;
+        for (char &c : key) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return key.size() == 12 ? key : std::string{};
+    }
+
+    // Parse every key the nested solver printed: both "Found Key: [..]" and
+    // "Candidate Key: [..]" lines, de-duplicated, preserving order.
+    static std::vector<std::string> parse_mfkey_candidates(const std::string &output)
+    {
+        std::vector<std::string> keys;
+        auto scan = [&](const char *prefix) {
+            size_t pos = 0;
+            const size_t plen = strlen(prefix);
+            while ((pos = output.find(prefix, pos)) != std::string::npos) {
+                const size_t start = pos + plen;
+                const size_t end = output.find(']', start);
+                pos = start;
+                if (end == std::string::npos || end <= start) continue;
+                const std::string k = normalize_key_hex12(output.substr(start, end - start));
+                if (!k.empty() && std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+            }
+        };
+        scan("Found Key: [");
+        scan("Candidate Key: [");
+        return keys;
+    }
+
+    // Convert a 12-char hex key string to 6 bytes.
+    static bool hex12_to_key(const std::string &hex, std::array<uint8_t, 6> &out)
+    {
+        if (hex.size() != 12) return false;
+        for (size_t i = 0; i < 6; ++i) {
+            const std::string pair = hex.substr(i * 2, 2);
+            char *endp = nullptr;
+            const unsigned long v = std::strtoul(pair.c_str(), &endp, 16);
+            if (endp == pair.c_str() || *endp != '\0') return false;
+            out[i] = static_cast<uint8_t>(v & 0xFFu);
+        }
+        return true;
+    }
+
+    // Active nested crypto1 attack on the M5 NFC CAP (ST25R3916 over SPI). Uses
+    // one dictionary key as an anchor, drives nested authentications against the
+    // remaining sectors, and recovers their keys with the `nested` solver (the
+    // single-device equivalent of the card-present MFKey64 flow). Results land
+    // in hw_mfkey_results_, same as the sniff-based paths.
+    void perform_nested_attack()
+    {
+        NfcHexLog::get().log_event("nested", "start nested attack");
+        std::vector<MfkeyResult> results;
+
+        NfcSpiDevice *dev = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            dev = spi_device_.get();
+        }
+        auto finish = [&]() {
+            int found_count = 0;
+            for (const auto &r : results) if (!r.key_hex.empty()) ++found_count;
+            char msg[64];
+            std::snprintf(msg, sizeof(msg), "done, %d/%d keys found",
+                          found_count, static_cast<int>(results.size()));
+            NfcHexLog::get().log_event("nested", msg);
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            hw_mfkey_running_  = false;
+            hw_mfkey_progress_ = 100;
+            hw_mfkey_results_  = results;
+        };
+
+#if defined(__linux__)
+        if (!dev || !dev->is_open()) {
+            NfcHexLog::get().log_event("nested", "no SPI device open");
+            finish();
+            return;
+        }
+
+        // Leave any card-emulation/listener state from a prior sniff.
+        if (dev->sniff_listener_running()) {
+            dev->sniff_stop_listener();
+            dev->sniff_init_reader();
+        }
+
+        std::vector<std::string> user_keys;
+        {
+            std::lock_guard<std::mutex> lk(mutex_);
+            user_keys = mifare_keys_hex_list_;
+        }
+
+        NfcSpiDevice::NestedPlan plan;
+        std::string perr;
+        if (!dev->nested_prepare(&user_keys, std::string(), plan, &perr)) {
+            NfcHexLog::get().log_event("nested", perr.empty() ? "prepare failed" : perr.c_str());
+            finish();
+            return;
+        }
+        {
+            char msg[112];
+            std::snprintf(msg, sizeof(msg), "plan: %d sectors, anchor blk %d cmd %02X",
+                          plan.sector_count, plan.known_block, plan.known_cmd);
+            NfcHexLog::get().log_event("nested", msg);
+        }
+
+        const std::string bin_dir = hal_path_mfkey_bin_dir();
+
+        int total_jobs = 0;
+        for (const auto &ts : plan.sectors) {
+            if (!ts.key_a_known) ++total_jobs;
+            if (!ts.key_b_known) ++total_jobs;
+        }
+        int done = 0;
+
+        auto recover_side = [&](const NfcSpiDevice::NestedTargetSector &ts, uint8_t cmd) {
+            if (cancel_hw_mfkey_.load()) return;
+            const uint8_t key_type = (cmd == 0x61) ? 1u : 0u;
+            MfkeyResult res{plan.uid, static_cast<uint8_t>(ts.sector), key_type, {}};
+
+            NfcSpiDevice::NestedCollection coll;
+            std::string cerr;
+            const bool collected = dev->nested_collect(
+                static_cast<uint8_t>(plan.known_block), plan.known_key, plan.known_cmd,
+                static_cast<uint8_t>(ts.trailer_block), cmd, coll, &cerr);
+
+            if (!collected) {
+                NfcHexLog::get().log_event("nested", cerr.empty() ? "collect failed" : cerr.c_str());
+            } else {
+                char cmdline[640];
+                if (coll.static_nonce) {
+                    std::snprintf(cmdline, sizeof(cmdline),
+                        "\"%s/nested\" %08x %08x %08x %x 2>/dev/null",
+                        bin_dir.c_str(), coll.uid, coll.a.anchor, coll.a.nt_enc,
+                        static_cast<unsigned>(coll.a.parity));
+                } else {
+                    std::snprintf(cmdline, sizeof(cmdline),
+                        "\"%s/nested\" --win %08x %08x %08x %x %08x %08x %x %d %d 2>/dev/null",
+                        bin_dir.c_str(), coll.uid,
+                        coll.a.anchor, coll.a.nt_enc, static_cast<unsigned>(coll.a.parity),
+                        coll.b.anchor, coll.b.nt_enc, static_cast<unsigned>(coll.b.parity),
+                        coll.d_hint, coll.window);
+                }
+                NfcHexLog::get().log_event("nested", cmdline);
+                const std::string out = run_cmd_capture(cmdline);
+                const std::vector<std::string> cands = parse_mfkey_candidates(out);
+                {
+                    char m[64];
+                    std::snprintf(m, sizeof(m), "sector %d key%c: %zu candidates",
+                                  ts.sector, key_type ? 'B' : 'A', cands.size());
+                    NfcHexLog::get().log_event("nested", m);
+                }
+                for (const auto &ck : cands) {
+                    if (cancel_hw_mfkey_.load()) break;
+                    std::array<uint8_t, 6> kb{};
+                    if (!hex12_to_key(ck, kb)) continue;
+                    if (dev->mfc_try_key(ts.trailer_block, kb, cmd)) {
+                        res.key_hex = ck;
+                        NfcHexLog::get().log_event("nested", (std::string("confirmed ") + ck).c_str());
+                        break;
+                    }
+                }
+            }
+
+            results.push_back(res);
+            ++done;
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            hw_mfkey_progress_ = done * 100 / std::max(1, total_jobs);
+        };
+
+        for (const auto &ts : plan.sectors) {
+            if (cancel_hw_mfkey_.load()) break;
+            if (!ts.key_a_known) recover_side(ts, 0x60);
+            if (cancel_hw_mfkey_.load()) break;
+            if (!ts.key_b_known) recover_side(ts, 0x61);
+        }
+#else
+        NfcHexLog::get().log_event("nested", "nested attack not supported on this platform");
+#endif
+        finish();
     }
 
     // ── Full dump download (triggered by user action "Download Data") ─────────

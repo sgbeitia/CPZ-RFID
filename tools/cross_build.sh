@@ -58,7 +58,7 @@ CardputerZero=y CONFIG_REPO_AUTOMATION=y scons -j"$(nproc)"
 mkdir -p dist_mfkey
 MF=main/tools/mfkey
 MF_SRCS="$MF/crapto1/crapto1.c $MF/crapto1/crypto1.c $MF/crapto1/bucketsort.c $MF/util_posix.c"
-for tool in mfkey32v2 mfkey64; do
+for tool in mfkey32v2 mfkey64 nested; do
   aarch64-linux-gnu-gcc -O2 -std=gnu99 -I"$MF" -I"$MF/crapto1" "$MF/$tool.c" $MF_SRCS -o "dist_mfkey/$tool"
 done
 
