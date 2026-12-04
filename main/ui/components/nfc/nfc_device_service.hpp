@@ -8317,55 +8317,65 @@ private:
         }
         int done = 0;
 
+        // One collect → solve → confirm pass. Returns the confirmed key (hex) or
+        // empty. Each pass re-collects fresh nonces (new anchors + timing), so a
+        // retry naturally re-rolls the PRNG jitter and any glitched capture.
+        auto attempt_side = [&](const NfcSpiDevice::NestedTargetSector &ts, uint8_t cmd,
+                                uint8_t key_type, int attempt) -> std::string {
+            NfcSpiDevice::NestedCollection coll;
+            std::string cerr;
+            if (!dev->nested_collect(
+                    static_cast<uint8_t>(plan.known_block), plan.known_key, plan.known_cmd,
+                    static_cast<uint8_t>(ts.trailer_block), cmd, coll, &cerr)) {
+                NfcHexLog::get().log_event("nested", cerr.empty() ? "collect failed" : cerr.c_str());
+                return {};
+            }
+
+            char cmdline[640];
+            if (coll.static_nonce) {
+                std::snprintf(cmdline, sizeof(cmdline),
+                    "\"%s/nested\" %08x %08x %08x %x 2>/dev/null",
+                    bin_dir.c_str(), coll.uid, coll.a.anchor, coll.a.nt_enc,
+                    static_cast<unsigned>(coll.a.parity));
+            } else {
+                std::snprintf(cmdline, sizeof(cmdline),
+                    "\"%s/nested\" --win %08x %08x %08x %x %08x %08x %x %d %d 2>/dev/null",
+                    bin_dir.c_str(), coll.uid,
+                    coll.a.anchor, coll.a.nt_enc, static_cast<unsigned>(coll.a.parity),
+                    coll.b.anchor, coll.b.nt_enc, static_cast<unsigned>(coll.b.parity),
+                    coll.d_hint, coll.window);
+            }
+            NfcHexLog::get().log_event("nested", cmdline);
+            const std::string out = run_cmd_capture(cmdline);
+            const std::vector<std::string> cands = parse_mfkey_candidates(out);
+            {
+                char m[96];
+                std::snprintf(m, sizeof(m), "sector %d key%c try %d: %zu candidates (d=%d W=%d)",
+                              ts.sector, key_type ? 'B' : 'A', attempt + 1, cands.size(),
+                              coll.d_hint, coll.window);
+                NfcHexLog::get().log_event("nested", m);
+            }
+            for (const auto &ck : cands) {
+                if (cancel_hw_mfkey_.load()) break;
+                std::array<uint8_t, 6> kb{};
+                if (!hex12_to_key(ck, kb)) continue;
+                if (dev->mfc_try_key(ts.trailer_block, kb, cmd)) {
+                    NfcHexLog::get().log_event("nested", (std::string("confirmed ") + ck).c_str());
+                    return ck;
+                }
+            }
+            return {};
+        };
+
+        constexpr int kMaxAttempts = 3;
         auto recover_side = [&](const NfcSpiDevice::NestedTargetSector &ts, uint8_t cmd) {
             if (cancel_hw_mfkey_.load()) return;
             const uint8_t key_type = (cmd == 0x61) ? 1u : 0u;
             MfkeyResult res{plan.uid, static_cast<uint8_t>(ts.sector), key_type, {}};
-
-            NfcSpiDevice::NestedCollection coll;
-            std::string cerr;
-            const bool collected = dev->nested_collect(
-                static_cast<uint8_t>(plan.known_block), plan.known_key, plan.known_cmd,
-                static_cast<uint8_t>(ts.trailer_block), cmd, coll, &cerr);
-
-            if (!collected) {
-                NfcHexLog::get().log_event("nested", cerr.empty() ? "collect failed" : cerr.c_str());
-            } else {
-                char cmdline[640];
-                if (coll.static_nonce) {
-                    std::snprintf(cmdline, sizeof(cmdline),
-                        "\"%s/nested\" %08x %08x %08x %x 2>/dev/null",
-                        bin_dir.c_str(), coll.uid, coll.a.anchor, coll.a.nt_enc,
-                        static_cast<unsigned>(coll.a.parity));
-                } else {
-                    std::snprintf(cmdline, sizeof(cmdline),
-                        "\"%s/nested\" --win %08x %08x %08x %x %08x %08x %x %d %d 2>/dev/null",
-                        bin_dir.c_str(), coll.uid,
-                        coll.a.anchor, coll.a.nt_enc, static_cast<unsigned>(coll.a.parity),
-                        coll.b.anchor, coll.b.nt_enc, static_cast<unsigned>(coll.b.parity),
-                        coll.d_hint, coll.window);
-                }
-                NfcHexLog::get().log_event("nested", cmdline);
-                const std::string out = run_cmd_capture(cmdline);
-                const std::vector<std::string> cands = parse_mfkey_candidates(out);
-                {
-                    char m[64];
-                    std::snprintf(m, sizeof(m), "sector %d key%c: %zu candidates",
-                                  ts.sector, key_type ? 'B' : 'A', cands.size());
-                    NfcHexLog::get().log_event("nested", m);
-                }
-                for (const auto &ck : cands) {
-                    if (cancel_hw_mfkey_.load()) break;
-                    std::array<uint8_t, 6> kb{};
-                    if (!hex12_to_key(ck, kb)) continue;
-                    if (dev->mfc_try_key(ts.trailer_block, kb, cmd)) {
-                        res.key_hex = ck;
-                        NfcHexLog::get().log_event("nested", (std::string("confirmed ") + ck).c_str());
-                        break;
-                    }
-                }
+            for (int attempt = 0; attempt < kMaxAttempts && res.key_hex.empty(); ++attempt) {
+                if (cancel_hw_mfkey_.load()) break;
+                res.key_hex = attempt_side(ts, cmd, key_type, attempt);
             }
-
             results.push_back(res);
             ++done;
             std::lock_guard<std::mutex> lk(pending_log_mutex_);

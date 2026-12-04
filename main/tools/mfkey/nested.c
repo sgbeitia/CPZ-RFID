@@ -152,82 +152,56 @@ static int cmp_u64(const void *a, const void *b) {
 }
 
 // Windowed recovery: the plaintext nonce is nt = prng_successor(anchor, d) for
-// some unknown true distance near `d_hint`. Collect parity-filtered candidate
-// keys across d in [d_hint-W, d_hint+W], sorted+deduped. The caller intersects
-// two such sets (from two independent nonces) to isolate the key.
-#define NESTED_MAXW 16
-#define NESTED_SETMAX (1 << 17)
-
-// Recover the per-distance candidate sets for one nonce: for each offset d in
-// [max(0,d_hint-W), d_hint+W], sets[k] = sorted/deduped candidate keys for
-// nt = prng_successor(anchor, d). Returns the number of offsets filled.
-static int recover_distance_sets(uint32_t uid, uint32_t anchor, uint32_t nt_enc,
-                                 int d_hint, int W,
-                                 uint64_t sets[][NESTED_SETMAX], size_t *counts) {
-    if (W > NESTED_MAXW) W = NESTED_MAXW;
-    int k = 0;
-    int d0 = d_hint - W; if (d0 < 0) d0 = 0;
-    for (int d = d0; d <= d_hint + W; ++d, ++k) {
-        size_t m = recover_candidates_opt(uid, prng_successor(anchor, (uint32_t)d),
-                                          nt_enc, 0, false, sets[k], NESTED_SETMAX);
-        if (m > 1) {
-            qsort(sets[k], m, sizeof(uint64_t), cmp_u64);
-            size_t w = 1;
-            for (size_t i = 1; i < m; ++i) if (sets[k][i] != sets[k][w - 1]) sets[k][w++] = sets[k][i];
-            m = w;
-        }
-        counts[k] = m;
-    }
-    return k;
-}
-
-static size_t intersect_sorted(const uint64_t *a, size_t na, const uint64_t *b, size_t nb,
-                               uint64_t *out, size_t max_out) {
-    size_t i = 0, j = 0, n = 0;
-    while (i < na && j < nb && n < max_out) {
-        if (a[i] == b[j]) { out[n++] = a[i]; ++i; ++j; }
-        else if (a[i] < b[j]) ++i; else ++j;
-    }
-    return n;
-}
+// some unknown true distance near `d_hint` (within ±W). The device cannot read
+// the plaintext nonce of an unknown sector, so it supplies an anchor (a known
+// plaintext nonce from the same PRNG timeline) and a calibrated distance.
+#define NESTED_MAXW 24            // widest half-window the solver will search
+#define NESTED_CANDMAX (1 << 17)  // per-distance candidate buffer for one nonce
 
 // Full nested solve from two independent nonces, each given as an anchor whose
 // PRNG successor at some unknown true distance (near d_hint, within ±W) is the
-// plaintext nonce. Intersects candidate sets PER distance-pair (so a correct
-// distance in A is never falsely paired with a wrong distance in B), then
-// parity-breaks any residual ties. Returns the number of resolved keys in out[].
+// plaintext nonce.
+//
+// Rather than materialising a candidate set for every distance of BOTH nonces
+// (O(W^2) memory, and a fixed per-set cap that can silently truncate the true
+// key), we stream nonce A: for each assumed A-distance we parity-recover its
+// candidate keys and immediately test each against nonce B across B's whole
+// window. A key is kept only if it reproduces (encB, parB) at some B-distance.
+// This needs one small candidate buffer, never truncates the decisive set, and
+// lets the window be wide enough to absorb real PRNG-timing jitter. Any residual
+// ties are confirmed on the device by a real authentication.
 static size_t nested_solve(uint32_t uid,
                            uint32_t anchorA, uint32_t encA, uint8_t parA,
                            uint32_t anchorB, uint32_t encB, uint8_t parB,
                            int d_hint, int W, uint64_t *out, size_t max_out) {
-    static uint64_t setsA[2 * NESTED_MAXW + 1][NESTED_SETMAX];
-    static uint64_t setsB[2 * NESTED_MAXW + 1][NESTED_SETMAX];
-    static size_t cntA[2 * NESTED_MAXW + 1];
-    static size_t cntB[2 * NESTED_MAXW + 1];
+    if (W > NESTED_MAXW) W = NESTED_MAXW;
     int d0 = d_hint - W; if (d0 < 0) d0 = 0;
-    int ka = recover_distance_sets(uid, anchorA, encA, d_hint, W, setsA, cntA);
-    int kb = recover_distance_sets(uid, anchorB, encB, d_hint, W, setsB, cntB);
+    const int dmax = d_hint + W;
 
-    // For every A-distance ∩ B-distance pair, keep common keys that ALSO match
-    // the observed parity at those exact distances. Tying parity to the precise
-    // distance (not a window) makes the check strong enough to isolate the key.
-    static uint64_t found[4096];
+    // Precompute nonce B's plaintext candidates across its window.
+    uint32_t ntB[2 * NESTED_MAXW + 1];
+    int nb = 0;
+    for (int dB = d0; dB <= dmax; ++dB) ntB[nb++] = prng_successor(anchorB, (uint32_t)dB);
+
+    static uint64_t candsA[NESTED_CANDMAX];
+    static uint64_t found[8192];
     size_t nf = 0;
-    for (int ia = 0; ia < ka; ++ia) {
-        const uint32_t ntA = prng_successor(anchorA, (uint32_t)(d0 + ia));
-        for (int ib = 0; ib < kb; ++ib) {
-            const uint32_t ntB = prng_successor(anchorB, (uint32_t)(d0 + ib));
-            uint64_t tmp[256];
-            size_t m = intersect_sorted(setsA[ia], cntA[ia], setsB[ib], cntB[ib], tmp, 256);
-            for (size_t t = 0; t < m && nf < 4096; ++t) {
-                if (key_matches(tmp[t], uid, ntA, encA, parA) &&
-                    key_matches(tmp[t], uid, ntB, encB, parB)) {
-                    found[nf++] = tmp[t];
+
+    for (int dA = d0; dA <= dmax && nf < 8192; ++dA) {
+        const uint32_t ntA = prng_successor(anchorA, (uint32_t)dA);
+        const size_t na = recover_candidates_opt(uid, ntA, encA, parA, true,
+                                                  candsA, NESTED_CANDMAX);
+        for (size_t i = 0; i < na && nf < 8192; ++i) {
+            const uint64_t key = candsA[i];
+            for (int ib = 0; ib < nb; ++ib) {
+                if (key_matches(key, uid, ntB[ib], encB, parB)) {
+                    found[nf++] = key;
+                    break;
                 }
             }
         }
     }
-    // Dedupe.
+    // Dedupe (the true key appears once per A-distance it survives).
     if (nf > 1) {
         qsort(found, nf, sizeof(uint64_t), cmp_u64);
         size_t w = 1;
@@ -275,37 +249,52 @@ static int run_selftest(void) {
     printf("selftest (single-nonce, key among candidates): %d/%d\n", ok, total);
 
     // Windowed two-nonce test: simulate the on-device calibrated-distance flow.
-    // Two nested auths with distinct anchors; true distance jitters around a
-    // hint; the window search + intersection must isolate exactly the key.
-    int wtotal = 0, wok = 0;
-    const int d_hint = 20, W = 4;
-    const int true_da = 22, true_db = 18;  // within [d_hint-W, d_hint+W]
-    for (size_t ki = 0; ki < sizeof(keys)/sizeof(keys[0]); ++ki) {
-        for (size_t ui = 0; ui < sizeof(uids)/sizeof(uids[0]); ++ui) {
-            const uint64_t key = keys[ki];
-            const uint32_t uid = uids[ui];
-            const uint32_t anchorA = 0x11223344u ^ (uint32_t)(ki * 2654435761u + ui);
-            const uint32_t anchorB = 0x55667788u ^ (uint32_t)(ki * 40503u + ui * 7u);
-            const uint32_t ntA = prng_successor(anchorA, true_da);
-            const uint32_t ntB = prng_successor(anchorB, true_db);
-            uint32_t encA = 0, encB = 0; uint8_t parA = 0, parB = 0;
-            tag_encode_nonce(key, uid, ntA, &encA, &parA);
-            tag_encode_nonce(key, uid, ntB, &encB, &parB);
+    // Two nested auths with distinct anchors; the true distance jitters around a
+    // hint (independently per nonce, including the window edges), and the window
+    // search must still isolate the key down to a handful the device can confirm
+    // by authentication. Sweeps several (d_hint, W, true-offset) configurations.
+    struct { int d_hint, W, offA, offB; } cfgs[] = {
+        {20, 4, +4, -4},   // true distance exactly on both window edges
+        {20, 4, -4, +4},   // opposite edges
+        {12, 8, +8, -7},   // wider window, near both edges
+        { 6, 8, -6, +5},   // hint near zero (d0 clamps at 0)
+    };
+    // A representative subset of keys/uids (the full cross-product is covered by
+    // the single-nonce test above); keep a few distinct uids, since the parity
+    // filter's candidate counts are uid-dependent.
+    const uint64_t wkeys[] = {0xFFFFFFFFFFFFULL, 0x000000000000ULL, 0xA0A1A2A3A4A5ULL};
+    const uint32_t wuids[] = {0x01020304u, 0xDEADBEEFu};
+    int wtotal = 0, wok = 0, wtight = 0;
+    for (size_t ci = 0; ci < sizeof(cfgs)/sizeof(cfgs[0]); ++ci) {
+        const int d_hint = cfgs[ci].d_hint, W = cfgs[ci].W;
+        const int true_da = d_hint + cfgs[ci].offA;
+        const int true_db = d_hint + cfgs[ci].offB;
+        for (size_t ki = 0; ki < sizeof(wkeys)/sizeof(wkeys[0]); ++ki) {
+            for (size_t ui = 0; ui < sizeof(wuids)/sizeof(wuids[0]); ++ui) {
+                const uint64_t key = wkeys[ki];
+                const uint32_t uid = wuids[ui];
+                const uint32_t anchorA = 0x11223344u ^ (uint32_t)(ki * 2654435761u + ui + ci * 131u);
+                const uint32_t anchorB = 0x55667788u ^ (uint32_t)(ki * 40503u + ui * 7u + ci * 17u);
+                const uint32_t ntA = prng_successor(anchorA, (uint32_t)true_da);
+                const uint32_t ntB = prng_successor(anchorB, (uint32_t)true_db);
+                uint32_t encA = 0, encB = 0; uint8_t parA = 0, parB = 0;
+                tag_encode_nonce(key, uid, ntA, &encA, &parA);
+                tag_encode_nonce(key, uid, ntB, &encB, &parB);
 
-            uint64_t res[64];
-            size_t nres = nested_solve(uid, anchorA, encA, parA, anchorB, encB, parB,
-                                       d_hint, W, res, 64);
-            bool has_key = false;
-            for (size_t r = 0; r < nres; ++r) if (res[r] == key) { has_key = true; break; }
-            // Success = true key present and only a handful of candidates (the
-            // device confirms the survivors by trying an actual authentication).
-            bool good = has_key && nres <= 8;
-            ++wtotal; if (good) ++wok;
-            if (!good) printf("  window MISS key=%012" PRIx64 " uid=%08x (nres=%zu has_key=%d)\n",
-                              key, uid, nres, (int)has_key);
+                uint64_t res[64];
+                size_t nres = nested_solve(uid, anchorA, encA, parA, anchorB, encB, parB,
+                                           d_hint, W, res, 64);
+                bool has_key = false;
+                for (size_t r = 0; r < nres; ++r) if (res[r] == key) { has_key = true; break; }
+                bool good = has_key && nres <= 8;
+                ++wtotal; if (good) ++wok; if (has_key && nres == 1) ++wtight;
+                if (!good) printf("  window MISS key=%012" PRIx64 " uid=%08x d=%d W=%d (nres=%zu has_key=%d)\n",
+                                  key, uid, d_hint, W, nres, (int)has_key);
+            }
         }
     }
-    printf("selftest (windowed two-nonce, key in <=8 candidates): %d/%d\n", wok, wtotal);
+    printf("selftest (windowed two-nonce, key in <=8 candidates): %d/%d  (unique: %d)\n",
+           wok, wtotal, wtight);
 
     return (ok == total && wok == wtotal) ? 0 : 2;
 }

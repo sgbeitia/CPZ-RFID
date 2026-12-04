@@ -4176,27 +4176,54 @@ public:
             return st25r_mfc_authenticate(known_cmd, known_block, known_key, su, crypto, nt0);
         };
 
-        // Calibration: auth(known) → nested-auth(known, decryptable). Same frame
-        // lengths as the target rounds, so the PRNG advance matches.
-        Crypto1Local cal;
-        uint32_t nt0_cal = 0;
-        if (!reselect_auth(cal, &nt0_cal)) {
-            if (error) *error = "nested: known-key auth failed (calibration)";
+        // Calibration: repeat auth(known) → nested-auth(known, decryptable),
+        // which has the SAME frame lengths as a target round, and measure the
+        // PRNG advance each time. The field free-runs the tag PRNG, so host
+        // scheduling makes this distance jitter; take several samples and use
+        // the median as the hint with the observed spread sizing the window.
+        constexpr int kCalibSamples = 7;
+        int dsamp[kCalibSamples];
+        int ngot = 0;
+        bool static_seen = false;
+        uint32_t nt_cal_last = 0;
+        bool any_cal_auth = false;
+        for (int i = 0; i < kCalibSamples; ++i) {
+            Crypto1Local cal;
+            uint32_t nt0_cal = 0;
+            if (!reselect_auth(cal, &nt0_cal)) continue;
+            any_cal_auth = true;
+            uint32_t enc_cal = 0;
+            uint8_t par_cal = 0;
+            if (!st25r_mfc_nested_nonce(cal, known_cmd, known_block, enc_cal, par_cal)) continue;
+            nt_cal_last = decrypt_nested_nonce(kknown, out.uid, enc_cal);
+            const int d_cal = nonce_distance_local(nt0_cal, nt_cal_last);
+            if (d_cal < 0) { static_seen = true; break; }  // fixed (non-PRNG) nonce
+            dsamp[ngot++] = d_cal;
+        }
+
+        if (static_seen) {
+            out.static_nonce = true;
+            out.d_hint = 0;
+            out.window = 0;
+        } else if (ngot == 0) {
+            if (error) *error = any_cal_auth ? "nested: calibration nonce capture failed"
+                                             : "nested: known-key auth failed (calibration)";
             set_rf_field(false);
             return false;
+        } else {
+            std::sort(dsamp, dsamp + ngot);
+            const int median = dsamp[ngot / 2];
+            const int lo = dsamp[0];
+            const int hi = dsamp[ngot - 1];
+            const int spread = std::max(median - lo, hi - median);
+            // Window covers the observed jitter plus margin, floored so a single
+            // unlucky calibration still leaves room, capped at the solver limit.
+            constexpr int kMargin = 6, kFloor = 8, kCeil = 24;
+            out.static_nonce = false;
+            out.d_hint = median;
+            out.window = std::min(kCeil, std::max(kFloor, spread + kMargin));
         }
-        uint32_t enc_cal = 0;
-        uint8_t par_cal = 0;
-        if (!st25r_mfc_nested_nonce(cal, known_cmd, known_block, enc_cal, par_cal)) {
-            if (error) *error = "nested: calibration nonce capture failed";
-            set_rf_field(false);
-            return false;
-        }
-        const uint32_t nt_cal = decrypt_nested_nonce(kknown, out.uid, enc_cal);
-        const int d_cal = nonce_distance_local(nt0_cal, nt_cal);
-        out.static_nonce = (d_cal < 0);
-        out.d_hint = out.static_nonce ? 0 : d_cal;
-        out.window = out.static_nonce ? 0 : 12;
+        const uint32_t nt_cal = nt_cal_last;
 
         // Two target rounds with distinct anchors (first-auth plaintext nonces).
         auto one_round = [&](NestedNonce &slot) -> bool {
