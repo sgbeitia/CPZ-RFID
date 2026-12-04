@@ -3540,17 +3540,33 @@ public:
         delay_ms(10);
         { uint8_t dummy = 0; st25r_read_reg(0x1A, dummy); }
 
-        st25r_write_reg(0x03, 0x08);  // ISO14443A initiator
-        st25r_write_reg(0x04, 0x00);  // 106kbps
-        st25r_write_reg(0x05, 0x00);  // standard parity
-        st25r_write_reg(0x09, 0x03);  // antenna drivers
-        st25r_write_reg(0x26, 0x80);  // mask osc irq
-        st25r_write_reg(0x0B, 0x08);
-        st25r_write_reg(0x0C, 0x2D);
-        st25r_write_reg(0x0D, 0xD8);
-        st25r_write_reg(0x0E, 0x22);
+        st25r_write_reg(0x03, 0x08);  // MODE: ISO14443A initiator, OOK (tr_am=0)
+        st25r_write_reg(0x04, 0x00);  // BIT_RATE: 106 kbps tx/rx
+        st25r_write_reg(0x05, 0x00);  // ISO14443A: chip generates parity, CRC on
+        st25r_write_reg(0x09, 0x03);  // STREAM_MODE cfg (ignored while MODE=ISO14443A)
 
-        mfc_direct_cmd(0xC8);              // NFC_INITIAL_FIELD_ON
+        // Receiver front-end. Aligned with the ST25R3916 106 kbps reader
+        // configuration that hardware-validated stacks use (RX full gain +
+        // matching correlator), so weak card load-modulation is actually
+        // demodulated. The previous RX_CONF3/4 gain-reduction values (0xD8/0x22)
+        // and the missing correlator config could swallow the tag's answer,
+        // which shows up as "no NT response" / nothing recovered.
+        st25r_write_reg(0x0B, 0x08);  // RX_CONF1: 1st-stage zero 600 kHz
+        st25r_write_reg(0x0C, 0x2D);  // RX_CONF2: AGC 3:1 + squelch after TX
+        st25r_write_reg(0x0D, 0x00);  // RX_CONF3: HF op, full gain on AM/PM
+        st25r_write_reg(0x0E, 0x00);  // RX_CONF4: no gain reduction
+        write_spaceb(0x0C, 0x51);     // CORR_CONF1: corr_s0|s4|s6
+        write_spaceb(0x0D, 0x00);     // CORR_CONF2: 424k mode off, sleep off
+
+        // Antenna tuning + TX pulse shaping for 106 kbps Type A.
+        st25r_write_reg(0x26, 0x82);  // ANT_TUNE_A
+        st25r_write_reg(0x27, 0x82);  // ANT_TUNE_B
+        write_spaceb(0x30, 0x40);     // OVERSHOOT_CONF1
+        write_spaceb(0x31, 0x03);     // OVERSHOOT_CONF2
+        write_spaceb(0x32, 0x40);     // UNDERSHOOT_CONF1
+        write_spaceb(0x33, 0x03);     // UNDERSHOOT_CONF2
+
+        mfc_direct_cmd(0xC8);              // NFC_INITIAL_FIELD_ON (RF collision avoidance)
         delay_ms(10);
         {
             uint8_t op = 0x80;

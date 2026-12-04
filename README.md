@@ -13,12 +13,12 @@ On the device (needs network access):
 curl -fsSL https://raw.githubusercontent.com/sgbeitia/CPZ-RFID/main/release/install.sh | sudo bash
 ```
 
-The script downloads `release/rfid_0.2.0-1_arm64.deb`, checks its SHA-256,
+The script downloads `release/rfid_0.2.1-1_arm64.deb`, checks its SHA-256,
 backs up the currently installed binary to `M5CardputerZero-RFID.orig` and
 installs the package. The app appears as **RFID** in APPLaunch.
 
-Manual install: copy `release/rfid_0.2.0-1_arm64.deb` to the device and run
-`sudo dpkg -i rfid_0.2.0-1_arm64.deb`.
+Manual install: copy `release/rfid_0.2.1-1_arm64.deb` to the device and run
+`sudo dpkg -i rfid_0.2.1-1_arm64.deb`.
 
 Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID`
 (or reinstall the official package from the AppStore).
@@ -80,6 +80,14 @@ Revert: `sudo cp /usr/share/APPLaunch/apps/rfid/M5CardputerZero-RFID.orig /usr/s
 > and a card with at least one known key. PRNG timing on the CAP is calibrated
 > against the known sector and absorbed by a search window; weak-PRNG cards are
 > the primary target.
+>
+> **M5 NFC CAP RX front-end fix (0.2.1):** the ST25R3916 reader bring-up now uses
+> the full-gain receiver + correlator configuration (RX_CONF3/4 = 0, correlator
+> and 106 kbps over/undershoot shaping, ANT_TUNE A/B = 0x82) that hardware-proven
+> ST25R3916 stacks use, instead of the earlier gain-reduced setup that could fail
+> to demodulate a card's load modulation. This affects every crypto1 path on the
+> CAP (dump, nested, sniffer reader re-init): if authentication previously
+> returned nothing, update to 0.2.1 and retry.
 
 ## Supported Protocols & Operations
 
