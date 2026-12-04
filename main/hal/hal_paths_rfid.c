@@ -65,7 +65,13 @@ void hal_paths_init(const char *exe_dir)
         else snprintf(s_nfc_keys_dir, sizeof(s_nfc_keys_dir), "%s/share/nfc/keys", root);
     }
 
-    if (nfc_root[0]) snprintf(s_nfc_log_dir, sizeof(s_nfc_log_dir), "%s/log", nfc_root);
+    if (nfc_root[0]) {
+        snprintf(s_nfc_log_dir, sizeof(s_nfc_log_dir), "%s/log", nfc_root);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0]) snprintf(s_nfc_log_dir, sizeof(s_nfc_log_dir), "%s/rfid/logs", home);
+        /* else: keep compile-time default /home/pi/rfid/logs */
+    }
 }
 
 const char *hal_path_data_dir(void)         { return s_data_dir; }
