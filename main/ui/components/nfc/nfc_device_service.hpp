@@ -8303,7 +8303,9 @@ private:
         NfcHexLog::get().log_event("nested",
             "no Fudan backdoor; collecting hardnested parity nonces");
 
-        const int want = 2500;  // enough for the parity-leak solver
+        // CraptEV1's sum-property prediction needs good first-byte coverage;
+        // ~10k nonces solves reliably (validated end-to-end), 4-6k is marginal.
+        const int want = 10000;
         NfcSpiDevice::HardnestedData hn;
         std::string herr;
         {
@@ -8355,7 +8357,9 @@ private:
 
         push_log(std::string("Hardened card: ") + std::to_string(hn.nt_enc.size()) +
                  " nonces saved to " + fname);
-        push_log("Run the hardnested solver on this file to recover the key.");
+        push_log("Copy that file to a PC and run tools/hardnested_pc (build.sh then");
+        push_log("crack.sh) to recover sector " + std::to_string(target->sector) +
+                 " key" + std::string(1, keychar) + ".");
 #else
         (void)dev; (void)plan; (void)results;
 #endif

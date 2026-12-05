@@ -1,0 +1,9 @@
+# CraptEV1 is non-redistributable: build.sh downloads it here. Never commit it.
+craptev1/
+# build outputs
+solve_bs
+nonces2bs
+*.o
+# working files
+*.bs.txt
+*.nonces
