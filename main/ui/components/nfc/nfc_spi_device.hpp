@@ -4031,12 +4031,19 @@ public:
 
     bool st25r_mfc_read_block(Crypto1Local &crypto, uint8_t block, std::array<uint8_t, 16> &out)
     {
+        auto &hexlog = NfcHexLog::get();
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "MFC-READ blk%02X", block);
+        const uint8_t cmd_plain[2] = {0x30, block};
+        hexlog.log_tx(lbl, cmd_plain, 2);  // plaintext read cmd (goes out encrypted)
         uint8_t rx_len = 16;
         uint8_t rx[16] = {0};
         const uint8_t cmd[2] = {0x30, block};
         if (!st25r_mfc_transceive_encrypted(crypto, rx, rx_len, cmd, sizeof(cmd), 40, true, true) || rx_len != 16) {
+            hexlog.log_event(lbl, "FAIL");
             return false;
         }
+        hexlog.log_rx(lbl, rx, 16);
         std::copy(rx, rx + 16, out.begin());
         return true;
     }
@@ -4499,6 +4506,16 @@ public:
             }
         }
 
+        {
+            auto &hexlog = NfcHexLog::get();
+            int authed = 0;
+            for (int s = 0; s < sector_count; ++s)
+                if (sector_auth[static_cast<size_t>(s)].valid) ++authed;
+            char msg[72];
+            std::snprintf(msg, sizeof(msg), "P1: %d/%d sectors authed (%s)", authed, sector_count, proto);
+            hexlog.log_event("MFC-DUMP", msg);
+        }
+
         out_blocks->assign(static_cast<size_t>(block_count), std::vector<uint8_t>(16, 0x00));
         bool any_block_ok = false;
 
@@ -4512,8 +4529,14 @@ public:
             const int trailer_block = mfc_sector_trailer_block(sector);
 
             Crypto1Local crypto;
-            if (!authenticate_after_select(plan.auth_cmd, trailer_block, plan.key, crypto)) continue;
+            if (!authenticate_after_select(plan.auth_cmd, trailer_block, plan.key, crypto)) {
+                char m[48];
+                std::snprintf(m, sizeof(m), "P2 sector %d: reauth FAIL", sector);
+                NfcHexLog::get().log_event("MFC-DUMP", m);
+                continue;
+            }
 
+            int read_ok = 0;
             for (int i = 0; i < sector_blocks; ++i) {
                 const int block = first_block + i;
                 std::array<uint8_t, 16> data{};
@@ -4521,12 +4544,25 @@ public:
                     if (block >= 0 && block < block_count) {
                         (*out_blocks)[static_cast<size_t>(block)].assign(data.begin(), data.end());
                         any_block_ok = true;
+                        ++read_ok;
                     }
                 }
+            }
+            {
+                char m[56];
+                std::snprintf(m, sizeof(m), "P2 sector %d: read %d/%d blocks", sector, read_ok, sector_blocks);
+                NfcHexLog::get().log_event("MFC-DUMP", m);
             }
         }
 
         set_rf_field(false);
+
+        {
+            char m[64];
+            std::snprintf(m, sizeof(m), "DUMP done: auth_ok=%d block_ok=%d",
+                          any_auth_ok ? 1 : 0, any_block_ok ? 1 : 0);
+            NfcHexLog::get().log_event("MFC-DUMP", m);
+        }
 
         if (!any_block_ok) {
             if (error) {
