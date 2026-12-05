@@ -4177,6 +4177,7 @@ public:
                         NestedCollection &out, std::string *error)
     {
         if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep nested/MFC-AUTH events
 
         std::vector<uint8_t> uid0;
         uint8_t sak0 = 0;
@@ -4317,6 +4318,7 @@ public:
                         std::string *error)
     {
         if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep nested/MFC-AUTH events
 
         std::vector<uint8_t> uid;
         uint8_t sak = 0;
@@ -4414,6 +4416,7 @@ public:
             if (error) *error = "SPI device not open";
             return false;
         }
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep MFC-AUTH/MFC-READ/MFC-DUMP events
 
         std::vector<uint8_t> uid;
         uint8_t sak = 0;
