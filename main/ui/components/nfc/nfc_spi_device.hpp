@@ -4773,6 +4773,7 @@ public:
 #if defined(__linux__)
         frame.clear();
         if (!is_open() || !sniff_running_) return false;
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep MFKEY-SPI/nonce events
 
         const auto start = std::chrono::steady_clock::now();
         while (true) {
@@ -4811,6 +4812,7 @@ public:
         if (!is_open() || !sniff_running_) return false;
         if (sniff_state_ != SniffState::Active) return false;
         if (!tx || tx_len == 0) return false;
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep MFKEY-SPI/nonce events
 
         mfc_direct_cmd(0xDB);  // CLEAR_FIFO
         if (!st25r_fifo_write(tx, tx_len)) return false;
