@@ -4207,8 +4207,9 @@ public:
         // the median as the hint with the observed spread sizing the window.
         constexpr int kCalibSamples = 7;
         int dsamp[kCalibSamples];
-        int ngot = 0;
-        bool static_seen = false;
+        int ngot = 0;              // samples with a valid PRNG distance
+        int static_count = 0;      // captures whose nonce was NOT PRNG-linked
+        int cap_count = 0;         // nested-nonce captures that succeeded
         uint32_t nt_cal_last = 0;
         bool any_cal_auth = false;
         for (int i = 0; i < kCalibSamples; ++i) {
@@ -4219,22 +4220,25 @@ public:
             uint32_t enc_cal = 0;
             uint8_t par_cal = 0;
             if (!st25r_mfc_nested_nonce(cal, known_cmd, known_block, enc_cal, par_cal)) continue;
+            ++cap_count;
             nt_cal_last = decrypt_nested_nonce(kknown, out.uid, enc_cal);
             const int d_cal = nonce_distance_local(nt0_cal, nt_cal_last);
-            if (d_cal < 0) { static_seen = true; break; }  // fixed (non-PRNG) nonce
+            {
+                char dm[88];
+                std::snprintf(dm, sizeof(dm), "cal sample %d: nt0=%08x ntn=%08x d=%d",
+                              i, nt0_cal, nt_cal_last, d_cal);
+                NfcHexLog::get().log_event("nested", dm);
+            }
+            // A single glitched capture can look non-PRNG; don't abort on the
+            // first -1. Keep every valid distance and only conclude "static"
+            // when NO sample was PRNG-linked.
+            if (d_cal < 0) { ++static_count; continue; }
             dsamp[ngot++] = d_cal;
         }
 
-        if (static_seen) {
-            out.static_nonce = true;
-            out.d_hint = 0;
-            out.window = 0;
-        } else if (ngot == 0) {
-            if (error) *error = any_cal_auth ? "nested: calibration nonce capture failed"
-                                             : "nested: known-key auth failed (calibration)";
-            set_rf_field(false);
-            return false;
-        } else {
+        if (ngot > 0) {
+            // At least one PRNG-linked sample → weak-nonce card. Use the valid
+            // samples; glitched (-1) captures are ignored.
             std::sort(dsamp, dsamp + ngot);
             const int median = dsamp[ngot / 2];
             const int lo = dsamp[0];
@@ -4246,6 +4250,22 @@ public:
             out.static_nonce = false;
             out.d_hint = median;
             out.window = std::min(kCeil, std::max(kFloor, spread + kMargin));
+            char sm[72];
+            std::snprintf(sm, sizeof(sm), "cal: weak PRNG, %d/%d valid, d_hint=%d W=%d",
+                          ngot, cap_count, out.d_hint, out.window);
+            NfcHexLog::get().log_event("nested", sm);
+        } else if (cap_count > 0 && static_count == cap_count) {
+            // Every successful capture was non-PRNG → genuine static/hardened nonce.
+            out.static_nonce = true;
+            out.d_hint = 0;
+            out.window = 0;
+            NfcHexLog::get().log_event("nested",
+                "cal: static/hardened nonce (no PRNG distance in any sample)");
+        } else {
+            if (error) *error = any_cal_auth ? "nested: calibration nonce capture failed"
+                                             : "nested: known-key auth failed (calibration)";
+            set_rf_field(false);
+            return false;
         }
         const uint32_t nt_cal = nt_cal_last;
 
