@@ -328,8 +328,14 @@ private:
     // Append one line to today's log file. The FILE* is kept open and only
     // re-opened when the mode prefix or the date changes: opening, creating
     // directories and closing the file for every SPI frame used to saturate
-    // the SD card and stall the app. Files are capped at kMaxFileBytes so a
-    // long emulation session cannot fill the storage.
+    // the SD card and stall the app.
+    //
+    // When a file reaches kMaxFileBytes it is ROTATED (logrotate style) rather
+    // than capped: the live file "<base>" becomes "<base>.1", older rotations
+    // shift up (.1->.2, ...), the oldest beyond kMaxRotations is deleted, and a
+    // fresh "<base>" is opened. This bounds disk use at (kMaxRotations+1) files
+    // while never silently dropping later lines (the old cap made the nested /
+    // dump events vanish once a few big dumps filled the file).
     void write_file_line(const std::string &prefix, const std::string &line)
     {
         std::lock_guard<std::mutex> fl(file_mutex_);
@@ -337,21 +343,38 @@ private:
         if (!file_ || key != file_key_) {
             if (file_) { std::fclose(file_); file_ = nullptr; }
             file_key_ = key;
-            file_capped_ = false;
-            const std::string path = today_file_with_prefix(prefix);
-            file_ = std::fopen(path.c_str(), "a");
+            file_base_ = today_file_with_prefix(prefix);  // full path; does mkdir -p
+            file_ = std::fopen(file_base_.c_str(), "a");
             if (!file_) return;
             // Line buffered: one write() per line, data survives a crash.
             std::setvbuf(file_, nullptr, _IOLBF, 4096);
         }
-        if (file_capped_) return;
         const long pos = std::ftell(file_);
         if (pos >= 0 && pos > kMaxFileBytes) {
-            std::fprintf(file_, "[log file size limit reached; further lines only kept in memory]\n");
-            file_capped_ = true;
-            return;
+            rotate_locked();
+            if (!file_) return;
         }
         std::fprintf(file_, "%s\n", line.c_str());
+    }
+
+    // Rotate the current base log file. Caller holds file_mutex_ and file_base_
+    // names the live file. Best-effort: rename/remove failures are ignored and
+    // logging simply continues in a fresh base file.
+    void rotate_locked()
+    {
+        if (file_) { std::fclose(file_); file_ = nullptr; }
+        if (file_base_.empty()) return;
+        // Drop the oldest rotation, then shift the rest up by one.
+        const std::string oldest = file_base_ + "." + std::to_string(kMaxRotations);
+        std::remove(oldest.c_str());
+        for (int i = kMaxRotations - 1; i >= 1; --i) {
+            const std::string from = file_base_ + "." + std::to_string(i);
+            const std::string to   = file_base_ + "." + std::to_string(i + 1);
+            std::rename(from.c_str(), to.c_str());
+        }
+        std::rename(file_base_.c_str(), (file_base_ + ".1").c_str());
+        file_ = std::fopen(file_base_.c_str(), "w");
+        if (file_) std::setvbuf(file_, nullptr, _IOLBF, 4096);
     }
 
     static std::string today_date_string()
@@ -369,11 +392,14 @@ private:
         return date;
     }
 
-    static constexpr long kMaxFileBytes = 16L * 1024L * 1024L;
+    // Per-file size before rotation, and how many rotated files to keep.
+    // Max disk use for one prefix/day ≈ (kMaxRotations + 1) * kMaxFileBytes.
+    static constexpr long kMaxFileBytes = 5L * 1024L * 1024L;  // 5 MB per file
+    static constexpr int  kMaxRotations = 3;                   // base + .1 .2 .3 → ~20 MB
     std::mutex file_mutex_;
     FILE *file_ = nullptr;
     std::string file_key_;
-    bool file_capped_ = false;
+    std::string file_base_;  // full path of the current (live) log file
 };
 
 // ── LoggingTransport ─────────────────────────────────────────────────────────
