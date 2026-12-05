@@ -4308,6 +4308,94 @@ public:
         return out.valid;
     }
 
+    // ---- Hardnested (hardened-card) nonce collection -----------------------
+    // A hardened MIFARE Classic (EV1 / many clones) does NOT draw its nonces
+    // from the weak 16-bit LFSR, so the classic nested distance attack is
+    // impossible (calibration above reports static/hardened). The hardnested
+    // attack instead exploits the *parity* leak: for each nested auth the tag
+    // leaks ~1 bit about the keystream via the transmitted parity bits. With a
+    // few thousand (encrypted-nonce, parity) samples a state-table solver
+    // recovers the key. This method is Stage 1: it only COLLECTS the samples on
+    // the CAP; the heavy solve runs from the bundled `hardnested` binary (or on
+    // a PC) over the saved nonce file.
+    struct HardnestedData {
+        uint32_t uid = 0;       // last 4 bytes of UID (big-endian)
+        uint8_t  target_block = 0;
+        uint8_t  target_cmd = 0x60;   // 0x60 key A / 0x61 key B of the target
+        std::vector<uint32_t> nt_enc; // encrypted nonces (one per nested auth)
+        std::vector<uint8_t>  par;     // 4 parity bits each (bit i = byte i)
+    };
+
+    // Collect `want` (encrypted-nonce, parity) samples for `target_block`'s key,
+    // anchoring on the known sector `known_block`+`known_key` (known_cmd 60/61).
+    // Logs a running count under the "nested" tag. Returns false only if the
+    // card cannot be selected or not a single sample was captured.
+    bool hardnested_collect(uint8_t known_block, const std::array<uint8_t, 6> &known_key,
+                            uint8_t known_cmd, uint8_t target_block, uint8_t target_cmd,
+                            int want, HardnestedData &out, std::string *error)
+    {
+        if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+        if (want <= 0) want = 2048;
+        QuietLog quiet(*this);  // suppress per-SPI-frame spam; keep event logs
+
+        std::vector<uint8_t> uid0;
+        uint8_t sak0 = 0;
+        if (!st25r_nfca_select_uid(uid0, sak0) || uid0.size() < 4) {
+            if (error) *error = "hardnested: card select failed";
+            set_rf_field(false);
+            return false;
+        }
+        const std::string selected_uid = hex_compact(uid0.data(), uid0.size());
+        const uint8_t tail4[4] = {uid0[uid0.size() - 4], uid0[uid0.size() - 3],
+                                  uid0[uid0.size() - 2], uid0[uid0.size() - 1]};
+        out.uid = array_to32(tail4);
+        out.target_block = target_block;
+        out.target_cmd = target_cmd;
+        out.nt_enc.clear();
+        out.par.clear();
+        out.nt_enc.reserve(static_cast<size_t>(want));
+        out.par.reserve(static_cast<size_t>(want));
+
+        int fail_streak = 0;
+        for (int i = 0; i < want; ++i) {
+            std::vector<uint8_t> su;
+            uint8_t ss = 0;
+            Crypto1Local crypto;
+            if (!st25r_nfca_select_uid(su, ss) ||
+                hex_compact(su.data(), su.size()) != selected_uid ||
+                !st25r_mfc_authenticate(known_cmd, known_block, known_key, su, crypto)) {
+                if (++fail_streak > 40) break;
+                continue;
+            }
+            uint32_t enc = 0;
+            uint8_t par = 0;
+            if (!st25r_mfc_nested_nonce(crypto, target_cmd, target_block, enc, par)) {
+                if (++fail_streak > 40) break;
+                continue;
+            }
+            fail_streak = 0;
+            out.nt_enc.push_back(enc);
+            out.par.push_back(par);
+            if ((out.nt_enc.size() & 0xFFU) == 0) {
+                char pm[64];
+                std::snprintf(pm, sizeof(pm), "hardnested: collected %u/%d nonces",
+                              static_cast<unsigned>(out.nt_enc.size()), want);
+                NfcHexLog::get().log_event("nested", pm);
+            }
+        }
+
+        set_rf_field(false);
+        if (out.nt_enc.empty()) {
+            if (error) *error = "hardnested: no nonces captured";
+            return false;
+        }
+        char dm[80];
+        std::snprintf(dm, sizeof(dm), "hardnested: done, %u nonces (blk%02X cmd%02X)",
+                      static_cast<unsigned>(out.nt_enc.size()), target_block, target_cmd);
+        NfcHexLog::get().log_event("nested", dm);
+        return true;
+    }
+
     // Per-sector key knowledge for a nested attack plan.
     struct NestedTargetSector {
         int sector = 0;
