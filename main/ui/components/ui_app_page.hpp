@@ -141,17 +141,46 @@ public:
         lv_label_set_text(ui_TOP_time_Label, time_buf);
 
         hal_wifi_status_t ws = hal_wifi_get_status();
-        int sig = ws.connected ? ws.signal : 0;
-        uint32_t on_color  = 0x00CCFF;
-        uint32_t off_color = 0x4D4D4D;
+        // Normalise the WiFi signal to a 0..100 "quality" percentage. The HAL
+        // reports `signal` either as an RSSI in dBm (negative, e.g. -55) on a
+        // Linux/wpa_supplicant backend, or already as a 0..100 quality. The old
+        // code assumed 0..100 only, so a dBm value (always <= 0) left every bar
+        // off even on a strong link. Handle both:
+        //   dBm  : map -90 dBm -> 0 %, -30 dBm -> 100 %
+        //   0..100: use as-is
+        int quality = 0;
+        if (ws.connected) {
+            int s = ws.signal;
+            if (s < 0) {
+                quality = (s + 90) * 100 / 60;   // -90..-30 dBm -> 0..100
+            } else {
+                quality = s;
+            }
+            if (quality < 0)   quality = 0;
+            if (quality > 100) quality = 100;
+        }
+        const uint32_t on_color  = 0x00CCFF;
+        const uint32_t off_color = 0x4D4D4D;
+        // When connected always light the first bar so a weak but live link is
+        // never shown as "no signal".
+        const bool b1 = ws.connected;
+        const bool b2 = ws.connected && quality >= 35;
+        const bool b3 = ws.connected && quality >= 60;
+        const bool b4 = ws.connected && quality >= 80;
         lv_obj_set_style_bg_color(ui_TOP_SignalStrength_one,
-            lv_color_hex(sig > 0 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_color_hex(b1 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_set_style_bg_color(ui_TOP_SignalStrength_two,
-            lv_color_hex(sig >= 30 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_color_hex(b2 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_set_style_bg_color(ui_TOP_SignalStrength_three,
-            lv_color_hex(sig >= 60 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_color_hex(b3 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
         lv_obj_set_style_bg_color(ui_TOP_SignalStrength_four,
-            lv_color_hex(sig >= 80 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
+            lv_color_hex(b4 ? on_color : off_color), LV_PART_MAIN | LV_STATE_DEFAULT);
+
+        // Poll the battery on the same 5 s cadence. Previously the battery label
+        // only refreshed when an LV_EVENT_BATTERY event happened to fire, which
+        // left a stale/incorrect percentage when no event arrived.
+        hal_battery_info_t bat = hal_battery_read();
+        if (bat.valid) update_battery_status(bat);
     }
 
     void update_battery_status(const hal_battery_info_t &bat)

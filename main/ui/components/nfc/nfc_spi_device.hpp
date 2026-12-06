@@ -4508,16 +4508,30 @@ public:
     }
 #endif  // __linux__
 
+    // Per-sector key-recovery result from a MIFARE Classic dump, so the caller
+    // can show the user exactly which sectors were opened and with which key.
+    struct MfcSectorKey {
+        int sector = 0;
+        bool opened = false;
+        uint8_t auth_cmd = 0x60;            // 0x60 = key A, 0x61 = key B
+        std::array<uint8_t, 6> key{};       // the key that opened the sector
+        int blocks_read = 0;
+        int blocks_total = 0;
+    };
+
     // Key-authenticated MIFARE Classic dump over the SPI ST25R3916 (software
     // crypto1). Probes each sector with the default + user key dictionary, then
     // reads every block of the sectors whose key was found. Blocks that cannot
     // be authenticated/read are returned as 16 zero bytes so the block index
     // layout stays stable for the UI. Returns true if at least one block read.
+    // When out_keys is non-null it receives one entry per sector describing
+    // whether it opened and with which key/key-type.
     bool scan_and_dump_mfc(const std::vector<std::string> *key_hex_list,
                            const std::string &tag_hint,
                            I2cCardInfo *out_info,
                            std::vector<std::vector<uint8_t>> *out_blocks,
-                           std::string *error)
+                           std::string *error,
+                           std::vector<MfcSectorKey> *out_keys = nullptr)
     {
 #if defined(__linux__)
         if (fd_ < 0) {
@@ -4630,14 +4644,30 @@ public:
         out_blocks->assign(static_cast<size_t>(block_count), std::vector<uint8_t>(16, 0x00));
         bool any_block_ok = false;
 
+        if (out_keys) {
+            out_keys->clear();
+            out_keys->resize(static_cast<size_t>(sector_count));
+        }
+
         // Phase 2: read every block of each authenticated sector.
         for (int sector = 0; sector < sector_count; ++sector) {
             const auto &plan = sector_auth[static_cast<size_t>(sector)];
-            if (!plan.valid) continue;
-
             const int first_block = mfc_sector_first_block(sector);
             const int sector_blocks = mfc_sector_block_count(sector);
             const int trailer_block = mfc_sector_trailer_block(sector);
+
+            if (out_keys) {
+                MfcSectorKey &sk = (*out_keys)[static_cast<size_t>(sector)];
+                sk.sector = sector;
+                sk.blocks_total = sector_blocks;
+                if (plan.valid) {
+                    sk.opened = true;
+                    sk.auth_cmd = plan.auth_cmd;
+                    sk.key = plan.key;
+                }
+            }
+
+            if (!plan.valid) continue;
 
             Crypto1Local crypto;
             if (!authenticate_after_select(plan.auth_cmd, trailer_block, plan.key, crypto)) {
@@ -4659,6 +4689,21 @@ public:
                     }
                 }
             }
+
+            // Patch the recovered key into the sector trailer so the dump the
+            // user sees and saves carries it. MIFARE masks key A on read (and
+            // often key B), returning zeros; writing the known key into its
+            // slot is pure information gain. Key A -> bytes 0..5, key B ->
+            // bytes 10..15.
+            if (trailer_block >= 0 && trailer_block < block_count) {
+                auto &tr = (*out_blocks)[static_cast<size_t>(trailer_block)];
+                if (tr.size() == 16) {
+                    const int off = (plan.auth_cmd == 0x61) ? 10 : 0;
+                    for (int b = 0; b < 6; ++b) tr[static_cast<size_t>(off + b)] = plan.key[static_cast<size_t>(b)];
+                }
+            }
+
+            if (out_keys) (*out_keys)[static_cast<size_t>(sector)].blocks_read = read_ok;
             {
                 char m[56];
                 std::snprintf(m, sizeof(m), "P2 sector %d: read %d/%d blocks", sector, read_ok, sector_blocks);

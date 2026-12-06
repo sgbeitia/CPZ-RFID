@@ -6905,6 +6905,7 @@ private:
 
                 I2cCardInfo card_info;
                 std::vector<std::vector<uint8_t>> blocks;
+                std::vector<NfcSpiDevice::MfcSectorKey> mfc_sector_keys;
                 std::string dump_err;
                 bool dumped = false;
                 bool mfc_keyauth = false;
@@ -6928,7 +6929,8 @@ private:
                     std::string key_err;
                     dumped = spi_dev->scan_and_dump_mfc(&mifare_keys_hex_list_,
                                                         mfc_hint,
-                                                        &card_info, &blocks, &key_err);
+                                                        &card_info, &blocks, &key_err,
+                                                        &mfc_sector_keys);
                     if (dumped) {
                         mfc_keyauth = true;
                     } else {
@@ -6971,6 +6973,44 @@ private:
                         record.tag.identity_fields.erase("SAK");
                         record.tag.identity_fields["DSFID"] = "00";
                         record.tag.identity_fields["AFI"] = "00";
+                    }
+
+                    // ── Per-sector key summary ───────────────────────────────
+                    //    Shown in the dump panel (push_log) and the hex log, but
+                    //    NOT stored into raw_data/blocks_hex: those are consumed
+                    //    positionally and by exact size elsewhere (emulator
+                    //    write, key extraction, size==64 checks), so they must
+                    //    stay strictly "NN:hex" block lines. The recovered keys
+                    //    are instead patched into the sector trailers below, so
+                    //    the saved dump still carries them.
+                    if (mfc_keyauth && !mfc_sector_keys.empty()) {
+                        int opened = 0;
+                        for (const auto &sk : mfc_sector_keys) if (sk.opened) ++opened;
+                        const int total = static_cast<int>(mfc_sector_keys.size());
+
+                        char hdr[56];
+                        std::snprintf(hdr, sizeof(hdr), "=== Sectors opened: %d/%d ===", opened, total);
+                        push_log(hdr);
+
+                        auto key_hex = [](const std::array<uint8_t, 6> &k) {
+                            char b[13];
+                            std::snprintf(b, sizeof(b), "%02X%02X%02X%02X%02X%02X",
+                                          k[0], k[1], k[2], k[3], k[4], k[5]);
+                            return std::string(b);
+                        };
+                        for (const auto &sk : mfc_sector_keys) {
+                            char line[56];
+                            if (sk.opened) {
+                                std::snprintf(line, sizeof(line), "  S%02d %c=%s  (%d/%d blk)",
+                                              sk.sector, sk.auth_cmd == 0x61 ? 'B' : 'A',
+                                              key_hex(sk.key).c_str(),
+                                              sk.blocks_read, sk.blocks_total);
+                            } else {
+                                std::snprintf(line, sizeof(line), "  S%02d ------------ LOCKED", sk.sector);
+                            }
+                            push_log(line);
+                        }
+                        push_log("=== end keys ===");
                     }
 
                     std::vector<std::string> dump_lines;
