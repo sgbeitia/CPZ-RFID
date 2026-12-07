@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <vector>
 #include <utility>
@@ -1973,12 +1974,15 @@ public:
                                   std::atomic<int> *failed,
                                   std::atomic<int> *skipped,
                                   std::atomic<bool> *cancel,
+                                  const std::function<void(const std::string &)> *log,
                                   std::string *error)
     {
 #if defined(__linux__)
+        auto emit = [&](const std::string &s) { if (log && *log) (*log)(s); };
         if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
         if (blocks.empty()) { if (error) *error = "empty dump"; return false; }
 
+        emit("  unlocking Gen1A backdoor...");
         I2cCardInfo info;
         if (!select_card_iso14443a(&info, true)) {
             if (error) *error = "No card detected";
@@ -1999,6 +2003,7 @@ public:
             if (error) *error = "Not a Gen1A magic card";
             return false;
         }
+        emit("  unlocked, writing blocks...");
 
         const int total = static_cast<int>(blocks.size());
         for (int blk = 0; blk < total; ++blk) {
@@ -2013,7 +2018,13 @@ public:
             const bool is_trailer = mfc_block_is_trailer(blk);
             if (is_trailer) {
                 if (!write_trailers) { if (skipped) ++*skipped; continue; }
-                if (!mfc_access_bits_valid(b.data())) { if (skipped) ++*skipped; continue; }
+                if (!mfc_access_bits_valid(b.data())) {
+                    if (skipped) ++*skipped;
+                    char m[48];
+                    std::snprintf(m, sizeof(m), "  blk %d trailer: bad access bits, skip", blk);
+                    emit(m);
+                    continue;
+                }
             }
 
             bool ok = false;
@@ -2023,13 +2034,25 @@ public:
             }
             if (ok) { if (written) ++*written; }
             else    { if (failed)  ++*failed; }
+
+            // Report progress every 16 blocks (and on the final block) so the UI
+            // log shows live activity during the write.
+            if ((blk % 16) == 15 || blk == total - 1) {
+                char m[72];
+                std::snprintf(m, sizeof(m), "  wrote %d/%d (ok %d, err %d, skip %d)",
+                              blk + 1, total,
+                              written ? written->load() : 0,
+                              failed ? failed->load() : 0,
+                              skipped ? skipped->load() : 0);
+                emit(m);
+            }
         }
 
         set_rf_field(false);
         return true;
 #else
         (void)blocks; (void)write_trailers; (void)written; (void)failed;
-        (void)skipped; (void)cancel;
+        (void)skipped; (void)cancel; (void)log;
         if (error) *error = "SPI not supported";
         return false;
 #endif

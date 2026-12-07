@@ -5633,7 +5633,12 @@ private:
                     if (service_.start_clone_to_magic(rec, /*write_trailers=*/true, &cerr)) {
                         clone_in_progress_ = true;
                         ui_message_ = "Cloning to magic...";
+                        // Switch to the Read tab so the live write log is visible.
+                        current_tab_ = Tab::Read;
                         scan_log_lines_.push_back("> Clone to magic started...");
+                        scan_log_lines_.push_back("  Keep the magic fob on the reader.");
+                        log_scroll_offset_ = std::max(0,
+                            static_cast<int>(scan_log_lines_.size()) - read_log_visible_lines());
                     } else {
                         ui_message_ = cerr.empty() ? "Clone failed to start" : cerr;
                     }

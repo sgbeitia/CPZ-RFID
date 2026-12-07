@@ -7977,10 +7977,12 @@ private:
 
             std::lock_guard<std::mutex> op_lock(transport_op_mutex_);
             std::string werr;
+            const std::function<void(const std::string &)> clone_log =
+                [this](const std::string &line) { push_log(line); };
             const bool ran = spi_dev->scan_and_write_mfc_gen1a(
                 blocks, write_trailers,
                 &hw_clone_written_, &hw_clone_failed_, &hw_clone_skipped_,
-                &cancel_hw_clone_, &werr);
+                &cancel_hw_clone_, &clone_log, &werr);
 
             const int w = hw_clone_written_.load();
             const int f = hw_clone_failed_.load();
