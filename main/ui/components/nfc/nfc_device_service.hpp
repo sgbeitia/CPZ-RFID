@@ -7966,7 +7966,30 @@ private:
             pn532_parse_blocks(record.tag.raw_data, block_count, blocks);
             hw_clone_total_.store(block_count);
 
-            push_log("> Cloning dump to Gen1A magic card...");
+            // Keys to authenticate a Gen2/CUID fob (JSON + user .dic). For a
+            // Gen1A fob these are ignored (backdoor needs no auth).
+            std::vector<std::string> fob_keys;
+            {
+                std::set<std::string> seen;
+                auto add_key = [&](const std::string &raw) {
+                    std::string k;
+                    for (char c : raw) {
+                        if (std::isxdigit(static_cast<unsigned char>(c)))
+                            k.push_back(static_cast<char>(std::toupper(
+                                static_cast<unsigned char>(c))));
+                        if (k.size() == 12) break;
+                    }
+                    if (k.size() == 12 && seen.insert(k).second) fob_keys.push_back(k);
+                };
+                {
+                    std::lock_guard<std::mutex> lk(mutex_);
+                    for (const auto &k : mifare_keys_hex_list_) add_key(k);
+                }
+                for (const auto &fn : storage_.list_key_files())
+                    for (const auto &k : storage_.load_key_file(fn)) add_key(k);
+            }
+
+            push_log("> Cloning dump to magic card (auto Gen1A/Gen2)...");
             {
                 char m[80];
                 std::snprintf(m, sizeof(m), "  %d blocks, trailers: %s",
@@ -7979,8 +8002,8 @@ private:
             std::string werr;
             const std::function<void(const std::string &)> clone_log =
                 [this](const std::string &line) { push_log(line); };
-            const bool ran = spi_dev->scan_and_write_mfc_gen1a(
-                blocks, write_trailers,
+            const bool ran = spi_dev->scan_and_write_mfc_auto(
+                blocks, &fob_keys, write_trailers,
                 &hw_clone_written_, &hw_clone_failed_, &hw_clone_skipped_,
                 &cancel_hw_clone_, &clone_log, &werr);
 

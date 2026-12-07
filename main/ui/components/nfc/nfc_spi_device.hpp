@@ -2058,6 +2058,200 @@ public:
 #endif
     }
 
+    // Clone an MFC dump onto a Gen2/CUID magic card using authenticated crypto1
+    // writes (block 0 is writable on these cards). The fob is authenticated with
+    // its CURRENT keys — for a blank magic card that is FFFFFFFFFFFF; fob_keys
+    // (JSON + .dic) and the dump's own trailer keys are also tried so a re-clone
+    // of an already-written fob still works.
+    bool scan_and_write_mfc_gen2(const std::vector<std::vector<uint8_t>> &blocks,
+                                 const std::vector<std::string> *fob_keys,
+                                 bool write_trailers,
+                                 std::atomic<int> *written,
+                                 std::atomic<int> *failed,
+                                 std::atomic<int> *skipped,
+                                 std::atomic<bool> *cancel,
+                                 const std::function<void(const std::string &)> *log,
+                                 std::string *error)
+    {
+#if defined(__linux__)
+        auto emit = [&](const std::string &s) { if (log && *log) (*log)(s); };
+        if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+        if (blocks.empty()) { if (error) *error = "empty dump"; return false; }
+
+        const int total = static_cast<int>(blocks.size());
+        const int sector_count = (total >= 256) ? 40 : (total >= 64 ? 16 : 5);
+
+        std::vector<uint8_t> uid0;
+        uint8_t sak0 = 0;
+        if (!st25r_nfca_select_uid(uid0, sak0) || uid0.empty()) {
+            if (error) *error = "No card detected";
+            set_rf_field(false);
+            return false;
+        }
+        const std::string selected_uid = hex_compact(uid0.data(), uid0.size());
+
+        // Candidate keys to authenticate the FOB (not the dump): defaults, the
+        // user dictionary, and every distinct key present in the dump trailers.
+        std::vector<std::array<uint8_t, 6>> cand = mfc_default_keys();
+        append_external_mfc_keys(cand, fob_keys);
+        for (int s = 0; s < sector_count; ++s) {
+            const int tb = mfc_sector_trailer_block(s);
+            if (tb < 0 || tb >= total) continue;
+            const auto &tr = blocks[static_cast<size_t>(tb)];
+            if (tr.size() != 16) continue;
+            std::array<uint8_t, 6> ka{}, kb{};
+            for (int i = 0; i < 6; ++i) { ka[i] = tr[i]; kb[i] = tr[10 + i]; }
+            if (std::find(cand.begin(), cand.end(), ka) == cand.end()) cand.push_back(ka);
+            if (std::find(cand.begin(), cand.end(), kb) == cand.end()) cand.push_back(kb);
+        }
+
+        // Select the card afresh and return its UID bytes (same card only).
+        auto reselect = [&](std::vector<uint8_t> &su) -> bool {
+            uint8_t ss = 0;
+            if (!st25r_nfca_select_uid(su, ss)) return false;
+            return hex_compact(su.data(), su.size()) == selected_uid;
+        };
+
+        // Authenticate the fob's sector with the first candidate key that works,
+        // trying key A then key B. Returns the live crypto session.
+        auto auth_sector = [&](int trailer_block, Crypto1Local &crypto) -> bool {
+            for (const auto &k : cand) {
+                std::vector<uint8_t> su;
+                if (reselect(su) &&
+                    st25r_mfc_authenticate(0x60, static_cast<uint8_t>(trailer_block), k, su, crypto))
+                    return true;
+                su.clear();
+                if (reselect(su) &&
+                    st25r_mfc_authenticate(0x61, static_cast<uint8_t>(trailer_block), k, su, crypto))
+                    return true;
+            }
+            return false;
+        };
+
+        emit("  Gen2/CUID authenticated clone...");
+        bool any_auth = false;
+
+        for (int sector = 0; sector < sector_count; ++sector) {
+            if (cancel && cancel->load()) {
+                set_rf_field(false);
+                if (error) *error = "cancelled";
+                return false;
+            }
+            const int first_block = mfc_sector_first_block(sector);
+            const int sector_blocks = mfc_sector_block_count(sector);
+            const int trailer_block = mfc_sector_trailer_block(sector);
+
+            Crypto1Local crypto;
+            if (!auth_sector(trailer_block, crypto)) {
+                // Can't auth this sector on the fob: count its blocks as failed.
+                for (int i = 0; i < sector_blocks; ++i) { if (failed) ++*failed; }
+                char m[56];
+                std::snprintf(m, sizeof(m), "  sector %d: fob auth FAIL, skip", sector);
+                emit(m);
+                continue;
+            }
+            any_auth = true;
+
+            // Write data blocks first, trailer last.
+            for (int i = 0; i < sector_blocks; ++i) {
+                const int block = first_block + i;
+                const bool is_trailer = (block == trailer_block);
+                const auto &b = blocks[static_cast<size_t>(block)];
+                if (b.size() != 16) { if (skipped) ++*skipped; continue; }
+                if (is_trailer) {
+                    if (!write_trailers) { if (skipped) ++*skipped; continue; }
+                    if (!mfc_access_bits_valid(b.data())) {
+                        if (skipped) ++*skipped;
+                        char m[56];
+                        std::snprintf(m, sizeof(m), "  blk %d trailer: bad access, skip", block);
+                        emit(m);
+                        continue;
+                    }
+                }
+                bool ok = st25r_mfc_write_block(crypto, static_cast<uint8_t>(block), b.data());
+                if (!ok) {
+                    // Re-auth once and retry (a failed write desyncs the session).
+                    Crypto1Local c2;
+                    if (auth_sector(trailer_block, c2)) {
+                        crypto = c2;
+                        ok = st25r_mfc_write_block(crypto, static_cast<uint8_t>(block), b.data());
+                    }
+                }
+                if (ok) { if (written) ++*written; }
+                else    { if (failed)  ++*failed; }
+            }
+
+            {
+                char m[72];
+                std::snprintf(m, sizeof(m), "  sector %d/%d done (ok %d, err %d, skip %d)",
+                              sector + 1, sector_count,
+                              written ? written->load() : 0,
+                              failed ? failed->load() : 0,
+                              skipped ? skipped->load() : 0);
+                emit(m);
+            }
+        }
+
+        set_rf_field(false);
+        if (!any_auth) {
+            if (error) *error = "fob auth failed on all sectors (unknown keys?)";
+            return false;
+        }
+        return true;
+#else
+        (void)blocks; (void)fob_keys; (void)write_trailers; (void)written;
+        (void)failed; (void)skipped; (void)cancel; (void)log;
+        if (error) *error = "SPI not supported";
+        return false;
+#endif
+    }
+
+    // Clone an MFC dump onto a magic card, auto-detecting the generation:
+    // try the Gen1A backdoor first; if the card is not Gen1A, fall back to a
+    // Gen2/CUID authenticated clone. `fob_keys` are extra keys to authenticate
+    // a Gen2 fob (JSON + .dic); ignored for Gen1A.
+    bool scan_and_write_mfc_auto(const std::vector<std::vector<uint8_t>> &blocks,
+                                 const std::vector<std::string> *fob_keys,
+                                 bool write_trailers,
+                                 std::atomic<int> *written,
+                                 std::atomic<int> *failed,
+                                 std::atomic<int> *skipped,
+                                 std::atomic<bool> *cancel,
+                                 const std::function<void(const std::string &)> *log,
+                                 std::string *error)
+    {
+#if defined(__linux__)
+        auto emit = [&](const std::string &s) { if (log && *log) (*log)(s); };
+        if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+
+        // Probe Gen1A backdoor.
+        I2cCardInfo info;
+        bool is_g1a = false;
+        if (select_card_iso14443a(&info, true)) {
+            is_g1a = is_gen1a();
+            if (!is_g1a) {
+                gen1a_send_halt();
+                I2cCardInfo retry;
+                if (select_card_iso14443a(&retry, true)) is_g1a = is_gen1a();
+            }
+        }
+
+        if (is_g1a) {
+            emit("  detected Gen1A magic (backdoor).");
+            return scan_and_write_mfc_gen1a(blocks, write_trailers, written, failed,
+                                            skipped, cancel, log, error);
+        }
+        emit("  not Gen1A -> trying Gen2/CUID authenticated write.");
+        return scan_and_write_mfc_gen2(blocks, fob_keys, write_trailers, written,
+                                       failed, skipped, cancel, log, error);
+#else
+        (void)blocks; (void)fob_keys; (void)write_trailers; (void)written;
+        (void)failed; (void)skipped; (void)cancel; (void)log;
+        if (error) *error = "SPI not supported";
+        return false;
+#endif
+    }
+
     // Standard NTAG/MFU dump without Gen1A backdoor. Reads pages via READ cmd.
     bool scan_and_dump_mfu(I2cCardInfo *out_info,
                            std::vector<std::vector<uint8_t>> *out_blocks,
@@ -4215,6 +4409,39 @@ public:
         }
         hexlog.log_rx(lbl, rx, 16);
         std::copy(rx, rx + 16, out.begin());
+        return true;
+    }
+
+    // Authenticated crypto1 WRITE of one 16-byte block (MIFARE write cmd 0xA0).
+    // Requires an active authenticated session (crypto) on this block's sector.
+    // Two frames, each answered by an encrypted 4-bit ACK nibble (0x0A):
+    //   1) 0xA0 + block   2) 16 data bytes.  Used for Gen2/CUID magic clones
+    //   (block 0 is writable on those cards).
+    bool st25r_mfc_write_block(Crypto1Local &crypto, uint8_t block, const uint8_t data[16])
+    {
+        auto &hexlog = NfcHexLog::get();
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), "MFC-WRITE blk%02X", block);
+
+        // Phase 1: WRITE command, expect encrypted 4-bit ACK (no CRC on ACK).
+        const uint8_t cmd[2] = {0xA0, block};
+        uint8_t ack_len = 1;
+        uint8_t ack[1] = {0};
+        if (!st25r_mfc_transceive_encrypted(crypto, ack, ack_len, cmd, sizeof(cmd),
+                                            40, /*include_crc=*/false, /*decrypt=*/true) ||
+            ack_len != 1 || ack[0] != 0x0A) {
+            hexlog.log_event(lbl, "FAIL: no cmd ACK");
+            return false;
+        }
+        // Phase 2: 16 data bytes, expect encrypted 4-bit ACK.
+        uint8_t ack2_len = 1;
+        uint8_t ack2[1] = {0};
+        if (!st25r_mfc_transceive_encrypted(crypto, ack2, ack2_len, data, 16,
+                                            40, /*include_crc=*/false, /*decrypt=*/true) ||
+            ack2_len != 1 || ack2[0] != 0x0A) {
+            hexlog.log_event(lbl, "FAIL: no data ACK");
+            return false;
+        }
         return true;
     }
 
