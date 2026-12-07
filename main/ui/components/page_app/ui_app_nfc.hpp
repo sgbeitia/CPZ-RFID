@@ -155,6 +155,8 @@ private:
     // MFKey tool state
     bool last_hw_write_running_  = false;
     bool last_hw_mfkey_running_  = false;
+    bool last_hw_clone_running_  = false;
+    bool clone_in_progress_      = false;
     std::vector<nfc_app::NfcDeviceService::MfkeyResult> mfkey_results_;
     int  mfkey_result_idx_ = 0;
     // MFKey step-by-step wizard state
@@ -536,6 +538,37 @@ private:
             }
             self->last_hw_write_running_ = write_running_now;
         }
+        }
+        // Detect clone-to-magic completion
+        {
+            const bool clone_running_now = self->service_.clone_running();
+            if (self->last_hw_clone_running_ && !clone_running_now) {
+                const int w = self->service_.clone_written();
+                const int f = self->service_.clone_failed();
+                const int s = self->service_.clone_skipped();
+                char line[80];
+                if (self->service_.clone_ok()) {
+                    std::snprintf(line, sizeof(line),
+                                  "> Clone OK: %d written, %d skipped", w, s);
+                    self->scan_log_lines_.push_back(line);
+                    self->show_toast("Clone done");
+                    self->ui_message_ = "Clone done";
+                } else {
+                    std::snprintf(line, sizeof(line),
+                                  "> Clone FAIL: %d ok, %d err", w, f);
+                    self->scan_log_lines_.push_back(line);
+                    self->scan_log_lines_.push_back("  " + self->service_.clone_error());
+                    self->show_toast("Clone failed");
+                    self->ui_message_ = "Clone FAIL";
+                }
+                self->clone_in_progress_ = false;
+            } else if (clone_running_now) {
+                char pm[48];
+                std::snprintf(pm, sizeof(pm), "Cloning... %d%%",
+                              self->service_.clone_progress());
+                self->ui_message_ = pm;
+            }
+            self->last_hw_clone_running_ = clone_running_now;
         }
         // Detect UART test completion → drain logs to scan_log_lines_ and update result
         {
@@ -5195,7 +5228,13 @@ private:
         const bool is_nfcunit = (emu_kind == nfc_app::DeviceKind::NFCUnit);
         const auto &rec = saved_records_[saved_idx_];
         const bool record_from_i2c = (rec.meta.transport == nfc_app::TransportKind::I2cBus);
-        const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c;
+        // SPI ST25R3916 reader can clone an MFC dump onto a Gen1A magic card.
+        const bool is_spi_dev = (conn.endpoint.kind == nfc_app::TransportKind::SpiBus);
+        const bool spi_can_clone = is_spi_dev &&
+            (rec.tag.protocol == nfc_app::ProtocolKind::MifareClassic ||
+             rec.tag.raw_data.size() >= 64);
+        const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c ||
+                                       spi_can_clone;
         const bool has_first_action = is_i2c_dev || is_pn532killer;
         const int n_opts = has_first_action ? (show_write_to_tag ? 5 : 4)
                                             : (show_write_to_tag ? 4 : 3);
@@ -5204,7 +5243,8 @@ private:
         create_text(card, 8, 6, to_compact(rec.meta.display_name, 26).c_str(), 0xFFFFFF, 12);
 
         std::vector<const char *> options;
-        if (show_write_to_tag) options.push_back("Write to Tag");
+        if (show_write_to_tag)
+            options.push_back(spi_can_clone ? "Clone->Magic" : "Write to Tag");
         if (is_i2c_dev)
             options.push_back("Emulate");
         else if (is_pn532killer)
@@ -5534,7 +5574,12 @@ private:
         const bool is_pn532killer = (emu_kind2 == nfc_app::DeviceKind::PN532Killer);
         const auto &rec = saved_records_[saved_idx_];
         const bool record_from_i2c = (rec.meta.transport == nfc_app::TransportKind::I2cBus);
-        const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c;
+        const bool is_spi_dev = (conn2.endpoint.kind == nfc_app::TransportKind::SpiBus);
+        const bool spi_can_clone = is_spi_dev &&
+            (rec.tag.protocol == nfc_app::ProtocolKind::MifareClassic ||
+             rec.tag.raw_data.size() >= 64);
+        const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c ||
+                                       spi_can_clone;
         const bool has_first_action = is_i2c_dev || is_pn532killer;
         const int n_opts = has_first_action ? (show_write_to_tag ? 5 : 4)
                                             : (show_write_to_tag ? 4 : 3);
@@ -5578,6 +5623,19 @@ private:
                         modal_     = Modal::None;
                         modal_idx_ = 0;
                         start_pn532_write_async(saved_idx_);
+                    }
+                } else if (spi_can_clone) {
+                    // Clone the saved MFC dump onto a Gen1A magic card via the
+                    // SPI ST25R reader. Write data + block0 + valid trailers.
+                    modal_     = Modal::None;
+                    modal_idx_ = 0;
+                    std::string cerr;
+                    if (service_.start_clone_to_magic(rec, /*write_trailers=*/true, &cerr)) {
+                        clone_in_progress_ = true;
+                        ui_message_ = "Cloning to magic...";
+                        scan_log_lines_.push_back("> Clone to magic started...");
+                    } else {
+                        ui_message_ = cerr.empty() ? "Clone failed to start" : cerr;
                     }
                 } else {
                     ui_message_ = "Connect a writer device first";

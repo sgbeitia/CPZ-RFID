@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <utility>
@@ -1883,6 +1884,152 @@ public:
         }
         return true;
 #else
+        if (error) *error = "SPI not supported";
+        return false;
+#endif
+    }
+
+    // Write one 16-byte MFC block on a Gen1A magic card via the backdoor
+    // WRITE sequence (no crypto1 auth). Card must already be in the Gen1A
+    // unlocked state (call is_gen1a() first). The MIFARE write is two frames:
+    //   1) cmd 0xA0 + block addr (+CRC) → 4-bit ACK nibble 0x0A
+    //   2) 16 data bytes (+CRC)          → 4-bit ACK nibble 0x0A
+    bool gen1a_write_block(uint8_t block, const uint8_t data[16])
+    {
+#if defined(__linux__)
+        if (fd_ < 0) return false;
+
+        // Send a frame (hardware appends CRC) and expect a 4-bit ACK (0x0A).
+        auto send_with_crc_expect_ack = [&](const uint8_t *buf, size_t len) -> bool {
+            for (uint8_t iso : {uint8_t(0x00), uint8_t(0x40)}) {
+                direct_cmd(st25r_cmd::CLEAR_FIFO);
+                direct_cmd(st25r_cmd::CLEAR);
+                write_reg(st25r_reg::ISO14443A_NFC, iso);
+                write_reg(st25r_reg::NUM_TX_BYTES1, 0x00);
+                write_reg(st25r_reg::NUM_TX_BYTES2, static_cast<uint8_t>(len * 8));
+                write_fifo(buf, len);
+                direct_cmd(st25r_cmd::TRANSMIT_WITH_CRC);
+                uint8_t last_irq = 0, last_fifo = 0, last_irq_t = 0;
+                if (!wait_fifo_bytes(1, 60, &last_irq, &last_fifo, &last_irq_t)) continue;
+                uint8_t ack = 0;
+                size_t got = 0;
+                if (!read_fifo(&ack, 1, &got) || got < 1) continue;
+                const uint8_t lo = static_cast<uint8_t>(ack & 0x0F);
+                const uint8_t hi = static_cast<uint8_t>((ack >> 4) & 0x0F);
+                if (lo == 0x0A || hi == 0x0A) return true;
+            }
+            return false;
+        };
+
+        const uint8_t cmd[2] = {0xA0, block};
+        if (!send_with_crc_expect_ack(cmd, 2)) return false;
+        sleep_ms(1);
+        uint8_t payload[16];
+        std::memcpy(payload, data, 16);
+        if (!send_with_crc_expect_ack(payload, 16)) return false;
+        sleep_ms(1);
+        return true;
+#else
+        (void)block; (void)data;
+        return false;
+#endif
+    }
+
+    // True if `block` is a sector trailer in a 4K (256-block) layout.
+    // Sectors 0..31: 4 blocks each (trailer = block%4==3).
+    // Sectors 32..39: 16 blocks each (trailer = (block-128)%16==15).
+    static bool mfc_block_is_trailer(int block)
+    {
+        if (block < 128) return (block % 4) == 3;
+        return ((block - 128) % 16) == 15;
+    }
+
+    // Validate a sector trailer's access-bit integrity (bytes 6/7/8) using the
+    // standard inverted-nibble check, so a corrupt trailer is not written (which
+    // could permanently brick the sector). Returns true when the bits are sane.
+    static bool mfc_access_bits_valid(const uint8_t *trailer16)
+    {
+        const uint8_t b6 = trailer16[6], b7 = trailer16[7], b8 = trailer16[8];
+        auto hi = [](uint8_t x) { return static_cast<uint8_t>((x >> 4) & 0x0F); };
+        auto lo = [](uint8_t x) { return static_cast<uint8_t>(x & 0x0F); };
+        const uint8_t C1 = hi(b7), C2 = lo(b8), C3 = hi(b8);
+        const uint8_t iC1 = lo(b6), iC2 = hi(b6), iC3 = lo(b7);
+        return ((C1 ^ iC1) == 0x0F) && ((C2 ^ iC2) == 0x0F) && ((C3 ^ iC3) == 0x0F);
+    }
+
+    // Clone a MIFARE Classic dump onto a Gen1A magic card.
+    //   blocks         : parsed dump, one 16-byte entry per block (64 or 256).
+    //   write_trailers : when false, sector trailers are skipped entirely; when
+    //                    true, a trailer is written only if its access bits pass
+    //                    mfc_access_bits_valid() (otherwise skipped + counted as
+    //                    a skip, never a failure).
+    //   written/failed : atomic counters updated as blocks are written (nullable).
+    //   cancel         : set true to abort mid-write (nullable).
+    // Returns true if the card unlocked and the loop ran (check *failed for
+    // per-block errors).
+    bool scan_and_write_mfc_gen1a(const std::vector<std::vector<uint8_t>> &blocks,
+                                  bool write_trailers,
+                                  std::atomic<int> *written,
+                                  std::atomic<int> *failed,
+                                  std::atomic<int> *skipped,
+                                  std::atomic<bool> *cancel,
+                                  std::string *error)
+    {
+#if defined(__linux__)
+        if (fd_ < 0) { if (error) *error = "SPI device not open"; return false; }
+        if (blocks.empty()) { if (error) *error = "empty dump"; return false; }
+
+        I2cCardInfo info;
+        if (!select_card_iso14443a(&info, true)) {
+            if (error) *error = "No card detected";
+            return false;
+        }
+        bool unlocked = is_gen1a();
+        if (!unlocked) {
+            gen1a_send_halt();
+            I2cCardInfo retry;
+            if (select_card_iso14443a(&retry, true)) unlocked = is_gen1a();
+        }
+        if (!unlocked) {
+            I2cCardInfo retry;
+            if (select_card_iso14443a(&retry, true)) unlocked = is_gen1a();
+        }
+        if (!unlocked) {
+            set_rf_field(false);
+            if (error) *error = "Not a Gen1A magic card";
+            return false;
+        }
+
+        const int total = static_cast<int>(blocks.size());
+        for (int blk = 0; blk < total; ++blk) {
+            if (cancel && cancel->load()) {
+                set_rf_field(false);
+                if (error) *error = "cancelled";
+                return false;
+            }
+            const auto &b = blocks[static_cast<size_t>(blk)];
+            if (b.size() != 16) { if (skipped) ++*skipped; continue; }
+
+            const bool is_trailer = mfc_block_is_trailer(blk);
+            if (is_trailer) {
+                if (!write_trailers) { if (skipped) ++*skipped; continue; }
+                if (!mfc_access_bits_valid(b.data())) { if (skipped) ++*skipped; continue; }
+            }
+
+            bool ok = false;
+            for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+                ok = gen1a_write_block(static_cast<uint8_t>(blk), b.data());
+                if (!ok) sleep_ms(3);
+            }
+            if (ok) { if (written) ++*written; }
+            else    { if (failed)  ++*failed; }
+        }
+
+        set_rf_field(false);
+        return true;
+#else
+        (void)blocks; (void)write_trailers; (void)written; (void)failed;
+        (void)skipped; (void)cancel;
         if (error) *error = "SPI not supported";
         return false;
 #endif

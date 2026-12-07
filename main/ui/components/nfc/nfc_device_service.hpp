@@ -2902,6 +2902,94 @@ public:
         return hw_write_error_;
     }
 
+    // ── Clone a saved MFC dump onto a Gen1A magic card (SPI ST25R path) ────────
+    bool can_clone_to_magic(std::string *error = nullptr) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (connection_.endpoint.kind != TransportKind::SpiBus) {
+            if (error) *error = "Clone needs the SPI NFC reader";
+            return false;
+        }
+        if (!spi_device_ || !spi_device_->is_open()) {
+            if (error) *error = "SPI device not open";
+            return false;
+        }
+        return true;
+    }
+
+    // Start cloning the given saved record's MFC dump onto a Gen1A magic card.
+    // write_trailers=false clones data + block0 only; true also writes sector
+    // trailers whose access bits are valid (functional clone against a real
+    // reader). Progress is polled via clone_* accessors below.
+    bool start_clone_to_magic(const SavedRecord &record, bool write_trailers,
+                              std::string *error = nullptr)
+    {
+        if (scan_thread_.joinable()) scan_thread_.join();
+
+        if (record.tag.raw_data.empty()) {
+            if (error) *error = "No dump data in record";
+            return false;
+        }
+        std::string precheck;
+        if (!can_clone_to_magic(&precheck)) {
+            if (error) *error = precheck;
+            return false;
+        }
+
+        cancel_hw_clone_.store(true);
+        if (hw_clone_thread_.joinable()) hw_clone_thread_.join();
+        cancel_hw_clone_.store(false);
+
+        hw_clone_written_.store(0);
+        hw_clone_failed_.store(0);
+        hw_clone_skipped_.store(0);
+        hw_clone_total_.store(0);
+        {
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            hw_clone_running_ = true;
+            hw_clone_ok_      = false;
+            hw_clone_error_.clear();
+        }
+        SavedRecord rec_copy = record;
+        hw_clone_thread_ = std::thread([this, rec_copy, write_trailers]() {
+            perform_clone_to_magic(rec_copy, write_trailers);
+        });
+        return true;
+    }
+
+    bool clone_running() const
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        return hw_clone_running_;
+    }
+
+    bool clone_ok() const
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        return hw_clone_ok_;
+    }
+
+    std::string clone_error() const
+    {
+        std::lock_guard<std::mutex> lk(pending_log_mutex_);
+        return hw_clone_error_;
+    }
+
+    int clone_progress() const
+    {
+        const int total = hw_clone_total_.load();
+        if (total <= 0) return 0;
+        const int done = hw_clone_written_.load() + hw_clone_failed_.load() +
+                         hw_clone_skipped_.load();
+        int pct = (done * 100) / total;
+        if (pct > 100) pct = 100;
+        return pct;
+    }
+
+    int clone_written() const { return hw_clone_written_.load(); }
+    int clone_failed() const  { return hw_clone_failed_.load(); }
+    int clone_skipped() const { return hw_clone_skipped_.load(); }
+
     bool can_save_last_dump(std::string *error = nullptr) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -7759,6 +7847,18 @@ private:
     int  hw_write_progress_ = 0;             // 0-100
     bool hw_write_ok_       = false;          // guarded by pending_log_mutex_
     std::string hw_write_error_;              // guarded by pending_log_mutex_
+
+    // Async clone-to-magic (write a saved MFC dump onto a Gen1A magic card).
+    std::thread hw_clone_thread_;
+    std::atomic<bool> cancel_hw_clone_{false};
+    bool hw_clone_running_ = false;          // guarded by pending_log_mutex_
+    bool hw_clone_ok_      = false;          // guarded by pending_log_mutex_
+    std::string hw_clone_error_;             // guarded by pending_log_mutex_
+    std::atomic<int> hw_clone_written_{0};
+    std::atomic<int> hw_clone_failed_{0};
+    std::atomic<int> hw_clone_skipped_{0};
+    std::atomic<int> hw_clone_total_{0};
+
     Pn532NdefState pn532_ndef_;
 
     // Join a worker unless it is the calling thread (avoids self-join).
@@ -7837,6 +7937,77 @@ private:
             hw_write_ok_ = ok;
             hw_write_error_ = write_error;
             if (ok) hw_write_progress_ = 100;
+        }
+    }
+
+    // Worker: clone a saved MFC dump onto a Gen1A magic card via the SPI reader.
+    void perform_clone_to_magic(SavedRecord record, bool write_trailers)
+    {
+        NfcSpiDevice *spi_dev = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            spi_dev = spi_device_.get();
+        }
+
+        bool ok = false;
+        std::string err;
+
+        if (!spi_dev || !spi_dev->is_open()) {
+            err = "SPI device not open";
+        } else {
+            // 4K dumps have 256 blocks, 1K have 64. Detect from the card type
+            // string or the dump line count.
+            const bool is_4k =
+                (record.tag.tag_type.find("4K") != std::string::npos) ||
+                (record.tag.raw_data.size() > 64);
+            const int block_count = is_4k ? 256 : 64;
+
+            std::vector<std::vector<uint8_t>> blocks;
+            pn532_parse_blocks(record.tag.raw_data, block_count, blocks);
+            hw_clone_total_.store(block_count);
+
+            push_log("> Cloning dump to Gen1A magic card...");
+            {
+                char m[80];
+                std::snprintf(m, sizeof(m), "  %d blocks, trailers: %s",
+                              block_count, write_trailers ? "yes (valid only)" : "skipped");
+                push_log(m);
+            }
+            push_log("  Keep the magic card on the reader until done.");
+
+            std::lock_guard<std::mutex> op_lock(transport_op_mutex_);
+            std::string werr;
+            const bool ran = spi_dev->scan_and_write_mfc_gen1a(
+                blocks, write_trailers,
+                &hw_clone_written_, &hw_clone_failed_, &hw_clone_skipped_,
+                &cancel_hw_clone_, &werr);
+
+            const int w = hw_clone_written_.load();
+            const int f = hw_clone_failed_.load();
+            const int s = hw_clone_skipped_.load();
+            char summary[96];
+            std::snprintf(summary, sizeof(summary),
+                          "clone: %d written, %d failed, %d skipped", w, f, s);
+            push_log(summary);
+
+            if (!ran) {
+                err = werr.empty() ? "clone failed" : werr;
+            } else if (f > 0) {
+                err = std::string("completed with ") + std::to_string(f) +
+                      " block write errors";
+                ok = (w > 0);   // partial success still counts as ran
+            } else {
+                ok = true;
+            }
+            if (ok) push_log("Clone done. Verify with a Read/Dump of the fob.");
+            else    push_log(std::string("ERR ") + err);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(pending_log_mutex_);
+            hw_clone_running_ = false;
+            hw_clone_ok_ = ok;
+            hw_clone_error_ = err;
         }
     }
 
