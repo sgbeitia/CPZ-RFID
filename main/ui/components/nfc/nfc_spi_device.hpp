@@ -4412,6 +4412,32 @@ public:
         return true;
     }
 
+    // Read an encrypted 4-bit ACK nibble that follows a crypto1 write frame.
+    // The MIFARE ACK is a bare 4-bit frame (no parity, no CRC), so it must be
+    // read straight from the FIFO rather than through the 9-bit parity decoder
+    // used for byte responses. Advances the cipher by exactly 4 keystream bits
+    // (matching the 4-bit response) so the next frame stays in sync.
+    bool st25r_mfc_read_enc_ack(Crypto1Local &crypto, int timeout_ms)
+    {
+        St25rIrqStatus first_irq, last_irq;
+        uint16_t fifo_cnt = 0;
+        if (!st25r_wait_for_nfca_rx(first_irq, last_irq, timeout_ms)) {
+            if (!st25r_wait_fifo_after_missed_rxe(fifo_cnt)) return false;
+        } else {
+            if (!st25r_read_fifo_count(fifo_cnt)) return false;
+        }
+        if (fifo_cnt < 1) return false;
+        uint8_t raw[8] = {0};
+        const uint8_t n = static_cast<uint8_t>(std::min<uint16_t>(fifo_cnt, sizeof(raw)));
+        if (!st25r_fifo_read(raw, n)) return false;
+        // 4 ACK bits are LSB-first in the low nibble of the first FIFO byte.
+        const uint8_t enc = static_cast<uint8_t>(raw[0] & 0x0F);
+        uint8_t res = 0;
+        for (int b = 0; b < 4; ++b)
+            res |= static_cast<uint8_t>(crypto.step_with(0) ^ ((enc >> b) & 1U)) << b;
+        return res == 0x0A;
+    }
+
     // Authenticated crypto1 WRITE of one 16-byte block (MIFARE write cmd 0xA0).
     // Requires an active authenticated session (crypto) on this block's sector.
     // Two frames, each answered by an encrypted 4-bit ACK nibble (0x0A):
@@ -4423,22 +4449,24 @@ public:
         char lbl[24];
         std::snprintf(lbl, sizeof(lbl), "MFC-WRITE blk%02X", block);
 
-        // Phase 1: WRITE command, expect encrypted 4-bit ACK (no CRC on ACK).
+        // Phase 1: WRITE command 0xA0 + block (+CRC), expect 4-bit ACK.
         const uint8_t cmd[2] = {0xA0, block};
-        uint8_t ack_len = 1;
-        uint8_t ack[1] = {0};
-        if (!st25r_mfc_transceive_encrypted(crypto, ack, ack_len, cmd, sizeof(cmd),
-                                            40, /*include_crc=*/false, /*decrypt=*/true) ||
-            ack_len != 1 || ack[0] != 0x0A) {
+        if (!st25r_set_aux_crc_mode(true)) return false;
+        if (!st25r_mfc_send_encrypted(crypto, cmd, sizeof(cmd))) {
+            hexlog.log_event(lbl, "FAIL: cmd tx");
+            return false;
+        }
+        if (!st25r_mfc_read_enc_ack(crypto, 60)) {
             hexlog.log_event(lbl, "FAIL: no cmd ACK");
             return false;
         }
-        // Phase 2: 16 data bytes, expect encrypted 4-bit ACK.
-        uint8_t ack2_len = 1;
-        uint8_t ack2[1] = {0};
-        if (!st25r_mfc_transceive_encrypted(crypto, ack2, ack2_len, data, 16,
-                                            40, /*include_crc=*/false, /*decrypt=*/true) ||
-            ack2_len != 1 || ack2[0] != 0x0A) {
+        // Phase 2: 16 data bytes (+CRC), expect 4-bit ACK.
+        if (!st25r_set_aux_crc_mode(true)) return false;
+        if (!st25r_mfc_send_encrypted(crypto, data, 16)) {
+            hexlog.log_event(lbl, "FAIL: data tx");
+            return false;
+        }
+        if (!st25r_mfc_read_enc_ack(crypto, 60)) {
             hexlog.log_event(lbl, "FAIL: no data ACK");
             return false;
         }
