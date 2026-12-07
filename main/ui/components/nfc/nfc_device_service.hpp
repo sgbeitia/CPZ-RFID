@@ -6927,7 +6927,40 @@ private:
                     push_log("> Dumping SPI ST25R (MIFARE Classic)...");
                     push_log("> Trying crypto1 key authentication (default/known keys)...");
                     std::string key_err;
-                    dumped = spi_dev->scan_and_dump_mfc(&mifare_keys_hex_list_,
+                    // The SPI dump path historically only used the in-app JSON
+                    // key list (mifare_keys_hex_list_), ignoring the user's
+                    // ~/rfid/keys/*.dic dictionaries that the I2C path does load.
+                    // Merge both here so recovered/custom keys in a .dic file are
+                    // actually tried on this (ST25R3916) reader. Normalise to
+                    // uppercase 12-hex and de-duplicate.
+                    std::vector<std::string> spi_mfc_keys;
+                    {
+                        std::set<std::string> seen;
+                        auto add_key = [&](const std::string &raw) {
+                            std::string k;
+                            k.reserve(12);
+                            for (char c : raw) {
+                                if (std::isxdigit(static_cast<unsigned char>(c))) {
+                                    k.push_back(static_cast<char>(std::toupper(
+                                        static_cast<unsigned char>(c))));
+                                }
+                                if (k.size() == 12) break;
+                            }
+                            if (k.size() != 12) return;
+                            if (seen.insert(k).second) spi_mfc_keys.push_back(k);
+                        };
+                        for (const auto &k : mifare_keys_hex_list_) add_key(k);
+                        const auto key_files = storage_.list_key_files();
+                        for (const auto &fn : key_files) {
+                            for (const auto &k : storage_.load_key_file(fn)) add_key(k);
+                        }
+                        char key_msg[64];
+                        std::snprintf(key_msg, sizeof(key_msg),
+                                      "MFC keys (JSON+dic): %d",
+                                      static_cast<int>(spi_mfc_keys.size()));
+                        push_log(key_msg);
+                    }
+                    dumped = spi_dev->scan_and_dump_mfc(&spi_mfc_keys,
                                                         mfc_hint,
                                                         &card_info, &blocks, &key_err,
                                                         &mfc_sector_keys);
@@ -8469,6 +8502,27 @@ private:
         {
             std::lock_guard<std::mutex> lk(mutex_);
             user_keys = mifare_keys_hex_list_;
+        }
+        // Also fold in the user's ~/rfid/keys/*.dic dictionaries so recovered
+        // or custom keys can anchor the nested attack (and mark already-known
+        // sectors as solved), matching the SPI dump key loading.
+        {
+            std::set<std::string> seen(user_keys.begin(), user_keys.end());
+            const auto key_files = storage_.list_key_files();
+            for (const auto &fn : key_files) {
+                for (const auto &raw : storage_.load_key_file(fn)) {
+                    std::string k;
+                    k.reserve(12);
+                    for (char c : raw) {
+                        if (std::isxdigit(static_cast<unsigned char>(c)))
+                            k.push_back(static_cast<char>(std::toupper(
+                                static_cast<unsigned char>(c))));
+                        if (k.size() == 12) break;
+                    }
+                    if (k.size() == 12 && seen.insert(k).second)
+                        user_keys.push_back(k);
+                }
+            }
         }
 
         NfcSpiDevice::NestedPlan plan;
