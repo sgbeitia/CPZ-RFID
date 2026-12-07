@@ -6546,11 +6546,18 @@ private:
                 const bool mfc_like = (tag.protocol == ProtocolKind::MifareClassic) ||
                                       (to_upper(tag.tag_type).find("MIFARE CLASSIC") != std::string::npos);
                 if (mfc_like) {
-                    std::string magic_err;
-                    if (spi_dev->scan_and_dump_gen1a(nullptr, nullptr, &magic_err)) {
-                        tag.magic_type = "Gen1A";
-                    } else if (tag.magic_type.empty()) {
-                        tag.magic_type = "Normal";
+                    // Magic-card generation probe (read-only): Gen1A backdoor,
+                    // Gen4/GTU config read, else normal/Gen2/locked. Reported so
+                    // the user knows whether this card's UID can be cloned.
+                    const std::string magic = spi_dev->magic_probe_label();
+                    tag.magic_type = magic;
+                    push_log(std::string("MAGIC: ") + magic);
+                    if (magic.rfind("Gen1A", 0) == 0) {
+                        push_log("  -> UID is writable: full clone supported.");
+                    } else if (magic.rfind("Gen4", 0) == 0) {
+                        push_log("  -> Gen4/GTU: UID needs the Gen4 password sequence.");
+                    } else {
+                        push_log("  -> UID NOT writable here (data clones, UID will not).");
                     }
                 }
 

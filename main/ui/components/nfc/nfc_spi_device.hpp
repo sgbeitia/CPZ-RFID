@@ -1890,6 +1890,45 @@ public:
 #endif
     }
 
+    // Read-only magic-card generation probe. Returns a short human label by
+    // trying, in order: the Gen1A 7-bit backdoor (0x40/0x43) and the Gen4/GTU
+    // "Ultimate Magic" config read (CF <pwd> C6, default password 00000000).
+    // Both are non-destructive (no block is written). A normal card / locked
+    // Gen2-CUID answers neither probe.
+    std::string magic_probe_label()
+    {
+#if defined(__linux__)
+        if (fd_ < 0) return "Unknown";
+
+        // Gen1A backdoor (UID always writable).
+        {
+            I2cCardInfo ci;
+            if (select_card_iso14443a(&ci, true) && is_gen1a()) {
+                set_rf_field(false);
+                return "Gen1A (UID writable)";
+            }
+        }
+        // Gen4/GTU Ultimate Magic: config read with the default password.
+        {
+            I2cCardInfo ci;
+            if (select_card_iso14443a(&ci, true)) {
+                const uint8_t cmd[6] = {0xCF, 0x00, 0x00, 0x00, 0x00, 0xC6};
+                uint8_t rx[64] = {0};
+                uint8_t rx_len = sizeof(rx);
+                if (st25r_nfca_transceive(cmd, sizeof(cmd), true, rx, rx_len,
+                                          60, 0x00, false, 0) && rx_len >= 4) {
+                    set_rf_field(false);
+                    return "Gen4/GTU (default pwd)";
+                }
+            }
+        }
+        set_rf_field(false);
+        return "Normal / Gen2-CUID / locked";
+#else
+        return "Unknown";
+#endif
+    }
+
     // Write one 16-byte MFC block on a Gen1A magic card via the backdoor
     // WRITE sequence (no crypto1 auth). Card must already be in the Gen1A
     // unlocked state (call is_gen1a() first). The MIFARE write is two frames:
