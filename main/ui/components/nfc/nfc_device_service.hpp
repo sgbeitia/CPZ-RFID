@@ -6542,10 +6542,15 @@ private:
                 tag.raw_data.clear();
 
                 // SPI ST25R does not expose magic type in readCard(); probe it here
-                // so READ page can show Gen1A/Normal like PN532/I2C paths.
-                const bool mfc_like = (tag.protocol == ProtocolKind::MifareClassic) ||
-                                      (to_upper(tag.tag_type).find("MIFARE CLASSIC") != std::string::npos);
-                if (mfc_like) {
+                // so READ page can show Gen1A/Normal like PN532/I2C paths. Run it
+                // for ANY ISO14443A card (not only ones classified as MIFARE
+                // Classic) — a magic 4K often reports a bare ISO14443A / odd SAK,
+                // which previously skipped the probe. The probe is read-only and
+                // harmless on non-magic cards (NTAG/MFU → "Normal").
+                const bool is_14a = (tag.protocol == ProtocolKind::MifareClassic) ||
+                                    (tag.protocol == ProtocolKind::Iso14443A) ||
+                                    (to_upper(tag.tag_type).find("MIFARE CLASSIC") != std::string::npos);
+                if (is_14a) {
                     // Magic-card generation probe (read-only): Gen1A backdoor,
                     // Gen4/GTU config read, else normal/Gen2/locked. Reported so
                     // the user knows whether this card's UID can be cloned.
