@@ -8300,106 +8300,130 @@ private:
                                    std::vector<MfkeyResult> &results)
     {
 #if defined(__linux__)
-        const NfcSpiDevice::NestedTargetSector *target = nullptr;
-        uint8_t target_cmd = 0x60;
+        // For a full dump we only need ONE readable key per locked sector, and
+        // key A grants read in the common access-bit layouts, so target key A
+        // of every sector whose A is still unknown. This collects nonces for
+        // ALL locked sectors in a single Nested run (one .nonces file each),
+        // instead of one sector per run.
+        std::vector<const NfcSpiDevice::NestedTargetSector *> todo;
         for (const auto &ts : plan.sectors) {
-            if (!ts.key_a_known) { target = &ts; target_cmd = 0x60; break; }
-            if (!ts.key_b_known) { target = &ts; target_cmd = 0x61; break; }
+            if (!ts.key_a_known) todo.push_back(&ts);
         }
-        if (!target) {
+        if (todo.empty()) {
             NfcHexLog::get().log_event("nested", "hardnested: no unknown sector to collect");
             return;
         }
 
-        // ---- Fudan FM11RF08S / FM11RF08 backdoor probe ----------------------
+        // ---- Fudan FM11RF08S / FM11RF08 backdoor probe (once) ---------------
         // A "static encrypted nonce" is the signature of Shanghai Fudan clones,
         // which ship a universal factory backdoor key that authenticates to any
         // sector. If present, full key recovery is fast (static-nested), so no
         // heavy hardnested solve is needed. Probe before collecting.
-        struct BdKey { const char *name; std::array<uint8_t, 6> key; };
-        static const BdKey kBackdoorKeys[] = {
-            {"FM11RF08S", {{0xA3, 0x96, 0xEF, 0xA4, 0xE2, 0x4F}}},
-            {"FM11RF08",  {{0xA3, 0x16, 0x67, 0xA8, 0xCE, 0xC1}}},
-            {"FM11RF32N", {{0x51, 0x8B, 0x33, 0x54, 0xE7, 0x60}}},
-        };
-        for (const auto &bk : kBackdoorKeys) {
-            const bool okA = dev->mfc_try_key(target->trailer_block, bk.key, 0x60);
-            const bool okB = okA ? true : dev->mfc_try_key(target->trailer_block, bk.key, 0x61);
-            if (okA || okB) {
-                char bm[160];
-                std::snprintf(bm, sizeof(bm),
-                    "FUDAN %s backdoor works (key %02X%02X%02X%02X%02X%02X, %c) "
-                    "-> fast static-nested recovery possible",
-                    bk.name, bk.key[0], bk.key[1], bk.key[2], bk.key[3], bk.key[4], bk.key[5],
-                    okA ? 'A' : 'B');
-                NfcHexLog::get().log_event("nested", bm);
-                push_log(std::string("Tarjeta Fudan ") + bk.name +
-                         " detectada: tiene backdoor de fabrica.");
-                push_log("Recuperacion rapida de claves disponible (sin lector). "
-                         "Pendiente de implementar el recuperador en la siguiente version.");
-                return;
+        {
+            const NfcSpiDevice::NestedTargetSector *target = todo.front();
+            struct BdKey { const char *name; std::array<uint8_t, 6> key; };
+            static const BdKey kBackdoorKeys[] = {
+                {"FM11RF08S", {{0xA3, 0x96, 0xEF, 0xA4, 0xE2, 0x4F}}},
+                {"FM11RF08",  {{0xA3, 0x16, 0x67, 0xA8, 0xCE, 0xC1}}},
+                {"FM11RF32N", {{0x51, 0x8B, 0x33, 0x54, 0xE7, 0x60}}},
+            };
+            for (const auto &bk : kBackdoorKeys) {
+                const bool okA = dev->mfc_try_key(target->trailer_block, bk.key, 0x60);
+                const bool okB = okA ? true : dev->mfc_try_key(target->trailer_block, bk.key, 0x61);
+                if (okA || okB) {
+                    char bm[160];
+                    std::snprintf(bm, sizeof(bm),
+                        "FUDAN %s backdoor works (key %02X%02X%02X%02X%02X%02X, %c) "
+                        "-> fast static-nested recovery possible",
+                        bk.name, bk.key[0], bk.key[1], bk.key[2], bk.key[3], bk.key[4], bk.key[5],
+                        okA ? 'A' : 'B');
+                    NfcHexLog::get().log_event("nested", bm);
+                    push_log(std::string("Tarjeta Fudan ") + bk.name +
+                             " detectada: tiene backdoor de fabrica.");
+                    push_log("Recuperacion rapida de claves disponible (sin lector). "
+                             "Pendiente de implementar el recuperador en la siguiente version.");
+                    return;
+                }
             }
         }
         NfcHexLog::get().log_event("nested",
-            "no Fudan backdoor; collecting hardnested parity nonces");
+            "no Fudan backdoor; collecting hardnested parity nonces for all locked sectors");
+        push_log(std::string("Hardened: ") + std::to_string(todo.size()) +
+                 " sectores bloqueados; recolectando nonces (key A) de cada uno.");
 
         // CraptEV1's sum-property prediction needs good first-byte coverage;
         // ~10k nonces solves reliably (validated end-to-end), 4-6k is marginal.
         const int want = 10000;
-        NfcSpiDevice::HardnestedData hn;
-        std::string herr;
-        {
-            std::lock_guard<std::mutex> lk(pending_log_mutex_);
-            hw_mfkey_progress_ = 5;
+        const char keychar = 'A';
+        const uint8_t target_cmd = 0x60;
+        int saved_sectors = 0;
+
+        for (size_t i = 0; i < todo.size(); ++i) {
+            const NfcSpiDevice::NestedTargetSector *target = todo[i];
+            {
+                std::lock_guard<std::mutex> lk(pending_log_mutex_);
+                hw_mfkey_progress_ = 5 + static_cast<int>((90 * i) / todo.size());
+            }
+            push_log("Hardened: sector " + std::to_string(target->sector) + " (" +
+                     std::to_string(i + 1) + "/" + std::to_string(todo.size()) + ")...");
+
+            NfcSpiDevice::HardnestedData hn;
+            std::string herr;
+            if (!dev->hardnested_collect(
+                    static_cast<uint8_t>(plan.known_block), plan.known_key, plan.known_cmd,
+                    static_cast<uint8_t>(target->trailer_block), target_cmd, want, hn, &herr)) {
+                char em[160];
+                std::snprintf(em, sizeof(em), "hardnested sector %d: collect failed (%s)",
+                              target->sector, herr.empty() ? "?" : herr.c_str());
+                NfcHexLog::get().log_event("nested", em);
+                push_log(std::string("  sector ") + std::to_string(target->sector) +
+                         ": fallo al recolectar, sigo con el siguiente.");
+                continue;  // keep going with the other sectors
+            }
+
+            char fname[128];
+            std::snprintf(fname, sizeof(fname), "%s/hardnested_%08x_s%02d%c.nonces",
+                          hal_path_nfc_dumps_dir(), hn.uid, target->sector, keychar);
+
+            FILE *f = std::fopen(fname, "w");
+            if (!f) {
+                char em[160];
+                std::snprintf(em, sizeof(em), "hardnested: cannot write %s", fname);
+                NfcHexLog::get().log_event("nested", em);
+                continue;
+            }
+            std::fprintf(f, "# CPZ-RFID hardnested nonce capture\n");
+            std::fprintf(f, "uid=%08x\n", hn.uid);
+            std::fprintf(f, "block=%u\n", static_cast<unsigned>(hn.target_block));
+            std::fprintf(f, "keytype=%c\n", keychar);
+            std::fprintf(f, "nonces=%u\n", static_cast<unsigned>(hn.nt_enc.size()));
+            std::fprintf(f, "# nt_enc(hex8) par(hex,bit i = parity of byte i)\n");
+            for (size_t j = 0; j < hn.nt_enc.size(); ++j) {
+                std::fprintf(f, "%08x %x\n", hn.nt_enc[j], static_cast<unsigned>(hn.par[j] & 0x0F));
+            }
+            std::fclose(f);
+
+            char done[192];
+            std::snprintf(done, sizeof(done),
+                          "hardnested: saved %u nonces (sector %d key%c) -> %s",
+                          static_cast<unsigned>(hn.nt_enc.size()), target->sector, keychar, fname);
+            NfcHexLog::get().log_event("nested", done);
+            push_log(std::string("  sector ") + std::to_string(target->sector) + ": " +
+                     std::to_string(hn.nt_enc.size()) + " nonces -> " + fname);
+
+            // Surface each capture as a (keyless) result row so the UI reports
+            // the sectors worked on; the keys come from the solver over files.
+            MfkeyResult res{plan.uid, static_cast<uint8_t>(target->sector),
+                            static_cast<uint8_t>(0u), {}};
+            results.push_back(res);
+            ++saved_sectors;
         }
-        if (!dev->hardnested_collect(
-                static_cast<uint8_t>(plan.known_block), plan.known_key, plan.known_cmd,
-                static_cast<uint8_t>(target->trailer_block), target_cmd, want, hn, &herr)) {
-            NfcHexLog::get().log_event("nested", herr.empty() ? "hardnested: collect failed"
-                                                              : herr.c_str());
-            return;
-        }
 
-        const char keychar = (target_cmd == 0x61) ? 'B' : 'A';
-        char fname[128];
-        std::snprintf(fname, sizeof(fname), "%s/hardnested_%08x_s%02d%c.nonces",
-                      hal_path_nfc_dumps_dir(), hn.uid, target->sector, keychar);
-
-        FILE *f = std::fopen(fname, "w");
-        if (!f) {
-            char em[160];
-            std::snprintf(em, sizeof(em), "hardnested: cannot write %s", fname);
-            NfcHexLog::get().log_event("nested", em);
-            return;
-        }
-        std::fprintf(f, "# CPZ-RFID hardnested nonce capture\n");
-        std::fprintf(f, "uid=%08x\n", hn.uid);
-        std::fprintf(f, "block=%u\n", static_cast<unsigned>(hn.target_block));
-        std::fprintf(f, "keytype=%c\n", keychar);
-        std::fprintf(f, "nonces=%u\n", static_cast<unsigned>(hn.nt_enc.size()));
-        std::fprintf(f, "# nt_enc(hex8) par(hex,bit i = parity of byte i)\n");
-        for (size_t i = 0; i < hn.nt_enc.size(); ++i) {
-            std::fprintf(f, "%08x %x\n", hn.nt_enc[i], static_cast<unsigned>(hn.par[i] & 0x0F));
-        }
-        std::fclose(f);
-
-        char done[192];
-        std::snprintf(done, sizeof(done),
-                      "hardnested: saved %u nonces (sector %d key%c) -> %s",
-                      static_cast<unsigned>(hn.nt_enc.size()), target->sector, keychar, fname);
-        NfcHexLog::get().log_event("nested", done);
-
-        // Surface the capture as a (keyless) result row so the UI reports the
-        // sector worked on; the key itself comes from the solver over the file.
-        MfkeyResult res{plan.uid, static_cast<uint8_t>(target->sector),
-                        static_cast<uint8_t>(target_cmd == 0x61 ? 1u : 0u), {}};
-        results.push_back(res);
-
-        push_log(std::string("Hardened card: ") + std::to_string(hn.nt_enc.size()) +
-                 " nonces saved to " + fname);
-        push_log("Copy that file to a PC and run tools/hardnested_pc (build.sh then");
-        push_log("crack.sh) to recover sector " + std::to_string(target->sector) +
-                 " key" + std::string(1, keychar) + ".");
+        push_log(std::string("Hardened: recolectados ") + std::to_string(saved_sectors) +
+                 "/" + std::to_string(todo.size()) + " sectores en " +
+                 hal_path_nfc_dumps_dir() + ".");
+        push_log("Copia esos ficheros .nonces y envialos para recuperar las claves,");
+        push_log("o usa tools/hardnested_pc (build.sh + crack.sh) en un PC.");
 #else
         (void)dev; (void)plan; (void)results;
 #endif
