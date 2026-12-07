@@ -1936,6 +1936,52 @@ public:
 #endif
     }
 
+    // Robustly drive the card into the Gen1A unlocked state (several HALT +
+    // reselect + backdoor attempts). Returns true once unlocked.
+    bool gen1a_unlock_robust(int attempts = 5)
+    {
+        for (int t = 0; t < attempts; ++t) {
+            I2cCardInfo ci;
+            if (select_card_iso14443a(&ci, true) && is_gen1a()) return true;
+            gen1a_send_halt();
+            sleep_ms(3);
+        }
+        return false;
+    }
+
+    // Write block 0 (UID) via the Gen1A backdoor and verify by reading it back.
+    // Many "Gen2" fobs ACK an authenticated block-0 write but silently keep the
+    // old UID; the UID only changes through the backdoor. Returns true only when
+    // the read-back UID matches the first 4 bytes written.
+    bool gen1a_write_block0_verified(const uint8_t blk0[16])
+    {
+#if defined(__linux__)
+        if (fd_ < 0) return false;
+        if (!gen1a_unlock_robust()) { set_rf_field(false); return false; }
+
+        bool wrote = false;
+        for (int t = 0; t < 3 && !wrote; ++t) {
+            wrote = gen1a_write_block(0, blk0);
+            if (!wrote) { sleep_ms(5); gen1a_unlock_robust(2); }
+        }
+        if (!wrote) { set_rf_field(false); return false; }
+
+        // Verify: re-unlock and read block 0 back; compare the UID bytes.
+        bool verified = false;
+        if (gen1a_unlock_robust(3)) {
+            uint8_t rb[16] = {0};
+            if (gen1a_read_block(0, rb) && std::memcmp(rb, blk0, 4) == 0) {
+                verified = true;
+            }
+        }
+        set_rf_field(false);
+        return verified;
+#else
+        (void)blk0;
+        return false;
+#endif
+    }
+
     // True if `block` is a sector trailer in a 4K (256-block) layout.
     // Sectors 0..31: 4 blocks each (trailer = block%4==3).
     // Sectors 32..39: 16 blocks each (trailer = (block-128)%16==15).
@@ -2242,8 +2288,22 @@ public:
                                             skipped, cancel, log, error);
         }
         emit("  not Gen1A -> trying Gen2/CUID authenticated write.");
-        return scan_and_write_mfc_gen2(blocks, fob_keys, write_trailers, written,
-                                       failed, skipped, cancel, log, error);
+        const bool ran = scan_and_write_mfc_gen2(blocks, fob_keys, write_trailers, written,
+                                                 failed, skipped, cancel, log, error);
+        // Gen2 auth-write usually ACKs block 0 but keeps the old UID; the UID
+        // only changes via the Gen1A backdoor. If the dump has a block 0, try
+        // the backdoor and verify the UID actually changed.
+        if (ran && !blocks.empty() && blocks[0].size() == 16 &&
+            !(cancel && cancel->load())) {
+            emit("  setting UID (block 0) via Gen1A backdoor...");
+            if (gen1a_write_block0_verified(blocks[0].data())) {
+                emit("  UID/block0 written and verified OK.");
+            } else {
+                emit("  block0 NOT changed: fob UID is locked (not Gen1A-writable).");
+                emit("  -> data cloned, but the reader keys on UID: needs a Gen1A fob.");
+            }
+        }
+        return ran;
 #else
         (void)blocks; (void)fob_keys; (void)write_trailers; (void)written;
         (void)failed; (void)skipped; (void)cancel; (void)log;
