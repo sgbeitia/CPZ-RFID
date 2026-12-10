@@ -2720,6 +2720,53 @@ public:
         return spi_device_ && spi_device_->listener_active();
     }
 
+    // ── UID-only emulation probe ─────────────────────────────────────────────
+    // Present just the saved card's UID + anticollision (ATQA/SAK) to a reader,
+    // with NO crypto1. This is a diagnostic: hold it to the real reader and read
+    // the app log. The listener answers anticollision in software; if the reader
+    // then issues a MIFARE AUTH (0x60/0x61) it means the reader authenticates,
+    // so a UID-only clone (or UID-only fob) cannot open it — you need the keys
+    // and a Gen1A clone. If the reader is satisfied without AUTH, it is a
+    // UID-only reader and a plain UID clone would work. Crypto1 card emulation
+    // itself is not possible on this Linux+SPI path (response timing), so the
+    // probe only reports which kind of reader you have.
+    bool spi_emulate_uid_probe(const SavedRecord &record, std::string *error = nullptr)
+    {
+        if (scan_thread_.joinable()) scan_thread_.join();
+
+        std::vector<uint8_t> uid;
+        if (!record.tag.uid.empty()) parse_hex_bytes(record.tag.uid, &uid);
+        if (uid.size() != 4 && uid.size() != 7) {
+            if (error) *error = "record has no usable 4/7-byte UID";
+            return false;
+        }
+
+        // Present the standard live anticollision values for the card family
+        // (the manufacturer-block copy can carry extra bits a reader rejects).
+        bool is4k = false;
+        if (record.mifare_dump && record.mifare_dump->sector_count > 16) is4k = true;
+        const std::string &tt = record.tag.tag_type;
+        if (tt.find("4K") != std::string::npos || tt.find("4k") != std::string::npos) is4k = true;
+        const uint16_t atqa = is4k ? 0x0002 : 0x0004;
+        const uint8_t  sak  = is4k ? 0x18   : 0x08;
+
+        spi_emu_mfc_probe_.store(true);
+        spi_emu_logged_select_.store(false);
+        spi_emu_logged_auth_.store(false);
+
+        push_log(std::string("Emul UID: presentando UID ") + record.tag.uid +
+                 (is4k ? " (4K, SAK 18 ATQA 0002)." : " (1K, SAK 08 ATQA 0004)."));
+        push_log("Acerca el lector real y observa el log:");
+        push_log("  - 'acepto el UID' y abre, sin AUTH = lector solo-UID (clon facil).");
+        push_log("  - 'pidio AUTH Crypto1' = necesita claves + fob Gen1A.");
+
+        if (!spi_start_listener_a(uid, atqa, sak, error)) {
+            spi_emu_mfc_probe_.store(false);
+            return false;
+        }
+        return true;
+    }
+
     // SPI NTAG emulation memory buffer (loaded from JSON at profile start)
     std::vector<uint8_t> spi_ntag_memory() const
     {
@@ -5057,6 +5104,7 @@ private:
     void stop_spi_emulation_worker(bool stop_listener)
     {
         spi_emu_cancel_.store(true);
+        spi_emu_mfc_probe_.store(false);
         if (spi_emu_thread_.joinable()) spi_emu_thread_.join();
         if (stop_listener) {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -5346,6 +5394,25 @@ private:
                         anticollision_started = false;
                         anticollision_done    = true;
                     }
+                }
+
+                // ── UID-probe diagnostics (only in spi_emulate_uid_probe) ──
+                if (spi_emu_mfc_probe_.load() && anticollision_done &&
+                    !spi_emu_logged_select_.exchange(true)) {
+                    push_log("Emul UID: el lector acepto el UID (anticolision/SELECT OK). "
+                             "Si abre sin pedir AUTH, es un lector solo-UID.");
+                }
+                if (spi_emu_mfc_probe_.load() && anticollision_done &&
+                    (cmd0 == 0x60 || cmd0 == 0x61) && frame.size() >= 2) {
+                    if (!spi_emu_logged_auth_.exchange(true)) {
+                        char am[120];
+                        std::snprintf(am, sizeof(am),
+                            "Emul UID: el lector pidio AUTH Crypto1 (Key%c blk%u) -> autentica; "
+                            "solo-UID NO basta: necesitas claves + fob Gen1A.",
+                            cmd0 == 0x61 ? 'B' : 'A', static_cast<unsigned>(frame[1]));
+                        push_log(am);
+                    }
+                    // No crypto1 as a card on Linux+SPI → fall through to NAK.
                 }
 
                 // ── NTAG Data-exchange phase (after anticollision) ─────────
@@ -7812,6 +7879,10 @@ private:
     std::vector<uint8_t> spi_emu_uid_;
     uint16_t spi_emu_atqa_ = 0;
     uint8_t spi_emu_sak_ = 0;
+    // UID-only emulation probe (spi_emulate_uid_probe): log the reader's behavior.
+    std::atomic<bool> spi_emu_mfc_probe_{false};
+    std::atomic<bool> spi_emu_logged_select_{false};
+    std::atomic<bool> spi_emu_logged_auth_{false};
     std::vector<uint8_t> spi_ntag_mem_;  // NTAG emulation memory buffer (180 bytes for NTAG213)
     std::atomic<bool> nfc_unit_emu_running_{false};
     ProtocolKind nfc_unit_emu_protocol_ = ProtocolKind::Iso14443A;

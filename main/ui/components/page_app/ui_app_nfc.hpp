@@ -5233,11 +5233,15 @@ private:
         const bool spi_can_clone = is_spi_dev &&
             (rec.tag.protocol == nfc_app::ProtocolKind::MifareClassic ||
              rec.tag.raw_data.size() >= 64);
+        // SPI ST25R can also present just the saved UID (anticollision only) to
+        // probe whether the real reader is UID-only or demands Crypto1 auth.
+        const bool spi_can_emulate_uid = spi_can_clone && !rec.tag.uid.empty();
         const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c ||
                                        spi_can_clone;
         const bool has_first_action = is_i2c_dev || is_pn532killer;
-        const int n_opts = has_first_action ? (show_write_to_tag ? 5 : 4)
-                                            : (show_write_to_tag ? 4 : 3);
+        const int n_opts = (has_first_action ? (show_write_to_tag ? 5 : 4)
+                                             : (show_write_to_tag ? 4 : 3))
+                           + (spi_can_emulate_uid ? 1 : 0);
         const lv_coord_t card_h = static_cast<lv_coord_t>(24 + std::min(n_opts, 4) * 20 + (n_opts > 4 ? 12 : 0));
         lv_obj_t *card = make_modal_card(parent, 220, card_h, 0xF7A600);
         create_text(card, 8, 6, to_compact(rec.meta.display_name, 26).c_str(), 0xFFFFFF, 12);
@@ -5245,6 +5249,8 @@ private:
         std::vector<const char *> options;
         if (show_write_to_tag)
             options.push_back(spi_can_clone ? "Clone->Magic" : "Write to Tag");
+        if (spi_can_emulate_uid)
+            options.push_back("Emul UID");
         if (is_i2c_dev)
             options.push_back("Emulate");
         else if (is_pn532killer)
@@ -5578,16 +5584,20 @@ private:
         const bool spi_can_clone = is_spi_dev &&
             (rec.tag.protocol == nfc_app::ProtocolKind::MifareClassic ||
              rec.tag.raw_data.size() >= 64);
+        const bool spi_can_emulate_uid = spi_can_clone && !rec.tag.uid.empty();
         const bool show_write_to_tag = is_i2c_dev || is_pn532_dev || record_from_i2c ||
                                        spi_can_clone;
         const bool has_first_action = is_i2c_dev || is_pn532killer;
-        const int n_opts = has_first_action ? (show_write_to_tag ? 5 : 4)
-                                            : (show_write_to_tag ? 4 : 3);
-        // Write to Tag is now first; Emulate/Upload is second
+        const int n_opts = (has_first_action ? (show_write_to_tag ? 5 : 4)
+                                             : (show_write_to_tag ? 4 : 3))
+                           + (spi_can_emulate_uid ? 1 : 0);
+        // Order: [Write/Clone] [Emul UID (SPI)] [Emulate/Upload] Name Hex Delete
         const int idx_write   = show_write_to_tag ? 0 : -1;
+        const int idx_emu_uid = spi_can_emulate_uid ? 1 : -1;
         const int idx_emu     = has_first_action ? (show_write_to_tag ? 1 : 0) : -1;
-        const int idx_name    = has_first_action ? (show_write_to_tag ? 2 : 1)
-                                                  : (show_write_to_tag ? 1 : 0);
+        const int idx_name    = (has_first_action ? (show_write_to_tag ? 2 : 1)
+                                                   : (show_write_to_tag ? 1 : 0))
+                                + (spi_can_emulate_uid ? 1 : 0);
         const int idx_hex     = idx_name + 1;
         const int idx_delete  = idx_hex + 1;
 
@@ -5646,6 +5656,23 @@ private:
                     ui_message_ = "Connect a writer device first";
                     modal_     = Modal::None;
                     modal_idx_ = 0;
+                }
+            } else if (idx_emu_uid >= 0 && modal_idx_ == idx_emu_uid) {
+                // Emul UID — present the saved UID only (no crypto1) to probe
+                // whether the real reader is UID-only or demands Crypto1 auth.
+                modal_     = Modal::None;
+                modal_idx_ = 0;
+                std::string eerr;
+                if (service_.spi_emulate_uid_probe(rec, &eerr)) {
+                    ui_message_ = "Emulating UID...";
+                    current_tab_ = Tab::Read;
+                    scan_log_lines_.push_back("> Emul UID started. Hold device to the reader.");
+                    scan_log_lines_.push_back("  Watch for 'AUTH Crypto1' vs UID-only open.");
+                    scan_log_lines_.push_back("  Start a scan to stop emulation.");
+                    log_scroll_offset_ = std::max(0,
+                        static_cast<int>(scan_log_lines_.size()) - read_log_visible_lines());
+                } else {
+                    ui_message_ = eerr.empty() ? "Emul UID failed to start" : eerr;
                 }
             } else if (idx_emu >= 0 && modal_idx_ == idx_emu) {
                 // Emulate (I2C) / Upload to Slot (PN532Killer)
